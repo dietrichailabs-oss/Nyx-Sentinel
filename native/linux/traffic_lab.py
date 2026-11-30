@@ -65,13 +65,19 @@ with socket.socket(family, socket.SOCK_DGRAM) as s:
     print('RECEIVED ' + nonce, flush=True)
 '''
 UDP_SENDER = r'''
-import socket, sys
+import errno, socket, sys
 src, dst, port, nonce = sys.argv[1:5]
 family = socket.AF_INET6 if ':' in src else socket.AF_INET
 with socket.socket(family, socket.SOCK_DGRAM) as s:
     s.bind((src, 0)); s.settimeout(1.0)
     data = nonce.encode('ascii')
-    if s.sendto(data, (dst, int(port))) != len(data):
+    try:
+        count = s.sendto(data, (dst, int(port)))
+    except OSError as exc:
+        if exc.errno != errno.EPERM:
+            raise
+        print('SEND_EPERM', flush=True); raise SystemExit(7)
+    if count != len(data):
         raise RuntimeError('short datagram send')
 '''
 
@@ -157,7 +163,9 @@ def main():
             port = ready_line(receiver)
             sent = subprocess.run([ip, 'netns', 'exec', src_ns, sys.executable, '-c', UDP_SENDER,
                                    src, dst, str(port), nonce], capture_output=True, text=True, timeout=5, env=env)
-            if sent.returncode or sent.stdout or sent.stderr:
+            local_denial = (not expected and src_ns == a and
+                            (sent.returncode, sent.stdout, sent.stderr) == (7, 'SEND_EPERM\n', ''))
+            if not local_denial and (sent.returncode or sent.stdout or sent.stderr):
                 raise RuntimeError(f'{name}: sender not confirmed: {sent.stderr}')
             output, error = receiver.communicate(timeout=6)
             wanted = (0, f'RECEIVED {nonce}\n') if expected else (3, 'TIMEOUT\n')
