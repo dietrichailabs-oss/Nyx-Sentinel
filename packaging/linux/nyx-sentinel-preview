@@ -1,0 +1,14 @@
+#!/usr/bin/python3 -I
+"""Unprivileged launcher; use only the adjacent installed package tree."""
+import os
+from pathlib import Path
+import sys
+
+if os.geteuid() == 0:
+    sys.exit('Nyx Sentinel Preview must run as a regular user, not root.')
+# /usr/bin/nyx-sentinel-preview -> /usr/lib/nyx-sentinel-preview
+# Also supports running a deliberately extracted package for offline smoke tests.
+root = Path(__file__).resolve().parent.parent / 'lib' / 'nyx-sentinel-preview'
+sys.path.insert(0, str(root))
+from nyx_sentinel.__main__ import run
+raise SystemExit(run(sys.argv[1:] or ['gui']))

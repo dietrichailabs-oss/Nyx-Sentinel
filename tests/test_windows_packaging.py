@@ -1,0 +1,159 @@
+"""Source-level tests; no Windows, PyInstaller, Inno or firewall execution."""
+import importlib.util
+import json
+from pathlib import Path
+import struct
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+build = load('ns_windows_build', ROOT / 'packaging/windows/build_preview.py')
+entry = load('ns_windows_entry', ROOT / 'packaging/windows/desktop_entry.py')
+
+
+class WindowsStagingTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.root = Path(self.temp.name)
+
+    def test_stage_exact_module_set(self):
+        stage = build.stage(ROOT, self.root / 'stage')
+        self.assertEqual({p.stem for p in (stage / 'nyx_sentinel').glob('*.py')}, set(build.MODULES))
+        self.assertEqual({p.name for p in (stage / 'nyx_sentinel/assets').iterdir()}, set(build.ASSETS))
+        self.assertFalse(any(p.suffix.lower() in ('.exe', '.dll', '.sys') for p in stage.rglob('*')))
+
+    def test_manifest_matches_staged_bytes_and_version(self):
+        stage = build.stage(ROOT, self.root / 'stage')
+        manifest = json.loads((stage / 'source-manifest.json').read_text())
+        self.assertEqual(manifest['mode'], 'MONITOR_ONLY')
+        self.assertEqual(manifest['version'], build.version(ROOT))
+        actual = build.inventory(stage)
+        actual.pop('source-manifest.json')
+        self.assertEqual(manifest['files'], actual)
+        self.assertEqual((stage / 'version.iss').read_text(), f'#define AppVersion "{manifest["version"]}"\n')
+
+    def test_staging_reproducible(self):
+        first = build.stage(ROOT, self.root / 'first')
+        second = build.stage(ROOT, self.root / 'second')
+        self.assertEqual(build.inventory(first), build.inventory(second))
+
+    def test_existing_stage_not_overwritten(self):
+        dest = self.root / 'stage'
+        dest.mkdir()
+        marker = dest / 'marker'
+        marker.write_bytes(b'unchanged')
+        with self.assertRaises(FileExistsError):
+            build.stage(ROOT, dest)
+        self.assertEqual(marker.read_bytes(), b'unchanged')
+        self.assertEqual(list(dest.iterdir()), [marker])
+
+    def test_copy_exclusive(self):
+        src = self.root / 'source'; src.write_bytes(b'original')
+        dest = self.root / 'dest'; dest.write_bytes(b'untouched')
+        with self.assertRaises(FileExistsError):
+            build.copy_regular(src, dest)
+        self.assertEqual(dest.read_bytes(), b'untouched')
+
+    def test_symlink_rejected(self):
+        src = self.root / 'source'; src.write_bytes(b'original')
+        link = self.root / 'link'
+        if sys.platform != 'win32':
+            link.symlink_to(src)
+            with self.assertRaises(ValueError):
+                build.copy_regular(link, self.root / 'dest')
+            with self.assertRaises(ValueError):
+                build.inventory(self.root)
+        else:
+            with patch.object(Path, 'is_symlink', return_value=True):
+                with self.assertRaises(ValueError):
+                    build.copy_regular(src, self.root / 'dest')
+                with self.assertRaises(ValueError):
+                    build.inventory(self.root)
+
+    def test_wrong_platform_refused_before_staging(self):
+        with patch.object(build.sys, 'platform', 'linux'):
+            with self.assertRaisesRegex(RuntimeError, 'native x64 Windows'):
+                build.build(self.root / 'stage', self.root / 'ISCC.exe', self.root / 'notices')
+        self.assertFalse((self.root / 'stage').exists())
+
+    def test_x64_pe_header_fixture(self):
+        data = bytearray(90); data[:2] = b'MZ'; struct.pack_into('<I', data, 60, 64)
+        data[64:68] = b'PE\0\0'; struct.pack_into('<H', data, 68, 0x8664); struct.pack_into('<H', data, 88, 0x20b)
+        fixture = self.root / 'fixture'; fixture.write_bytes(data)
+        build.verify_x64_pe(fixture)
+        for offset, value in [(68, 0x14c), (88, 0x10b), (60, 2)]:
+            bad = bytearray(data); struct.pack_into('<H', bad, offset, value); fixture.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                build.verify_x64_pe(fixture)
+        fixture.write_bytes(b'MZ')
+        with self.assertRaises(ValueError):
+            build.verify_x64_pe(fixture)
+
+    def test_installer_per_user_no_activation_sections(self):
+        text = (ROOT / 'packaging/windows/installer.iss').read_text()
+        self.assertIn('PrivilegesRequired=lowest', text)
+        self.assertIn('DefaultDirName={localappdata}', text)
+        self.assertIn('RestartApplications=no', text)
+        sections = {line.strip().lower() for line in text.splitlines() if line.strip().startswith('[')}
+        self.assertEqual(sections, {'[setup]', '[files]', '[icons]'})
+        self.assertIn('bundle\\NyxSentinelPreview\\*', text)
+
+    def test_spec_declares_windowed_no_elevation(self):
+        text = (ROOT / 'packaging/windows/desktop.spec').read_text()
+        compile(text, 'desktop.spec', 'exec')
+        for flag in ('console=False', 'uac_admin=False', 'uac_uiaccess=False', 'upx=False'):
+            self.assertIn(flag, text)
+        for name in ('winpipe', 'windows_review', 'review_service', 'review_client', 'enforcement'):
+            self.assertIn('nyx_sentinel.' + name, text)
+
+
+class DesktopAdmissionTests(unittest.TestCase):
+    def test_wrong_platform(self):
+        with patch.object(entry.sys, 'platform', 'linux'), patch.object(entry.sys, 'argv', ['app']), patch.object(entry, 'error'), patch.object(entry, 'elevated') as check:
+            self.assertEqual(entry.main(), 2)
+            check.assert_not_called()
+
+    def test_arguments_refused(self):
+        with patch.object(entry.sys, 'platform', 'win32'), patch.object(entry.sys, 'argv', ['app', 'review-client']), patch.object(entry, 'error'), patch.object(entry, 'elevated') as check:
+            self.assertEqual(entry.main(), 2)
+            check.assert_not_called()
+
+    def test_elevated_and_unknown_rejected(self):
+        with patch.object(entry.sys, 'platform', 'win32'), patch.object(entry.sys, 'argv', ['app']), patch.object(entry, 'error') as error:
+            with patch.object(entry, 'elevated', return_value=True):
+                self.assertEqual(entry.main(), 2)
+            with patch.object(entry, 'elevated', side_effect=OSError('token unavailable')):
+                self.assertEqual(entry.main(), 2)
+            self.assertEqual(error.call_count, 2)
+
+    def test_standard_token_launches_without_endpoint(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        launch = Mock()
+        with patch.dict(sys.modules, {'nyx_sentinel.gui': SimpleNamespace(launch=launch)}), patch.object(entry.sys, 'platform', 'win32'), patch.object(entry.sys, 'argv', ['app']), patch.object(entry, 'elevated', return_value=False):
+            self.assertEqual(entry.main(), 0)
+            launch.assert_called_once_with()
+
+    def test_gui_failure_not_success(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        launch = Mock(side_effect=RuntimeError('private path'))
+        with patch.dict(sys.modules, {'nyx_sentinel.gui': SimpleNamespace(launch=launch)}), patch.object(entry.sys, 'platform', 'win32'), patch.object(entry.sys, 'argv', ['app']), patch.object(entry, 'elevated', return_value=False), patch.object(entry, 'error') as error:
+            self.assertEqual(entry.main(), 2)
+            self.assertNotIn('private path', error.call_args.args[0])
+
+
+if __name__ == '__main__':
+    unittest.main()

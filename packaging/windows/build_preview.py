@@ -1,0 +1,168 @@
+"""Stage and optionally build a non-elevated monitor-only Windows preview.
+No downloads, installs, signing, elevation, or firewall operations.
+"""
+from __future__ import annotations
+import argparse
+import hashlib
+from importlib import metadata
+import json
+from pathlib import Path
+import platform
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tomllib
+
+SOURCE = Path(__file__).resolve().parents[2]
+APP = 'NyxSentinelPreview'
+MODULES = ('__init__', 'countries_data', 'country', 'feeds', 'gui', 'history',
+           'monitor', 'observations', 'policy', 'ranges', 'window_chrome')
+ASSETS = ('sentinel_banner.png', 'sentinel_icon.ico', 'sentinel_icon.png')
+RECIPE = ('desktop_entry.py', 'desktop.spec', 'installer.iss', 'INSTALL.md')
+
+
+def copy_regular(src, dst):
+    if src.is_symlink() or not src.is_file():
+        raise ValueError(f'not a regular file: {src}')
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    with src.open('rb') as source, dst.open('xb') as target:
+        shutil.copyfileobj(source, target)
+
+
+def inventory(root):
+    result = {}
+    for p in sorted(root.rglob('*')):
+        if p.is_symlink():
+            raise ValueError(f'link forbidden: {p}')
+        if p.is_file():
+            result[p.relative_to(root).as_posix()] = digest(p)
+        elif not p.is_dir():
+            raise ValueError(f'unsupported file: {p}')
+    return result
+
+
+def digest(p):
+    with p.open('rb') as stream:
+        return hashlib.file_digest(stream, 'sha256').hexdigest()
+
+
+def version(source):
+    v = tomllib.loads((source / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
+    if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', v):
+        raise ValueError('invalid version')
+    return v
+
+
+def write_json(path, value):
+    with path.open('x', encoding='utf-8') as stream:
+        json.dump(value, stream, indent=2, sort_keys=True)
+        stream.write('\n')
+
+
+def stage(source, dest):
+    v = version(source)
+    dest.mkdir(parents=False, exist_ok=False)
+    for name in MODULES:
+        rel = Path('nyx_sentinel') / (name + '.py')
+        copy_regular(source / rel, dest / rel)
+    for name in ASSETS:
+        rel = Path('nyx_sentinel/assets') / name
+        copy_regular(source / rel, dest / rel)
+    for name in RECIPE:
+        copy_regular(source / 'packaging/windows' / name, dest / name)
+    copy_regular(source / 'LICENSE', dest / 'LICENSE')
+    (dest / 'version.iss').write_text(f'#define AppVersion "{v}"\n', encoding='ascii')
+    write_json(dest / 'source-manifest.json', {'version': v, 'mode': 'MONITOR_ONLY', 'files': inventory(dest)})
+    return dest
+
+
+def require_native():
+    if sys.platform != 'win32' or platform.machine().lower() not in ('amd64', 'x86_64') or struct.calcsize('P') != 8:
+        raise RuntimeError('native x64 Windows Python is required; use --stage-only elsewhere')
+    if sys.version_info < (3, 11):
+        raise RuntimeError('Python 3.11+ required')
+    import tkinter
+    import psutil
+    versions = {name: metadata.version(name) for name in ('pyinstaller', 'psutil', 'pyinstaller-hooks-contrib')}
+    if versions['pyinstaller'].split('.')[0] != '6':
+        raise RuntimeError('reviewed build recipe targets PyInstaller 6.x')
+    return {**versions, 'python': sys.version, 'tk': tkinter.TkVersion, 'platform': platform.platform()}
+
+
+def verify_x64_pe(path):
+    # Header sanity only, not signature or executable behavior verification.
+    with path.open('rb') as f:
+        head = f.read(64)
+        if len(head) != 64 or head[:2] != b'MZ':
+            raise ValueError('missing DOS executable header')
+        offset = struct.unpack_from('<I', head, 60)[0]
+        if not 64 <= offset <= 1024 * 1024:
+            raise ValueError('unexpected PE header offset')
+        f.seek(offset)
+        pe = f.read(26)
+    if len(pe) != 26 or pe[:4] != b'PE\0\0' or struct.unpack_from('<H', pe, 4)[0] != 0x8664 or struct.unpack_from('<H', pe, 24)[0] != 0x20b:
+        raise ValueError('expected x64 PE32+ executable')
+
+
+def build(dest, compiler, notices):
+    versions = require_native()
+    compiler = compiler.resolve(strict=True)
+    if not compiler.is_file() or compiler.name.lower() != 'iscc.exe':
+        raise ValueError('explicit trusted Inno Setup ISCC.exe required')
+    notices = notices.resolve(strict=True)
+    if not notices.is_dir():
+        raise ValueError('reviewed third-party notices directory required')
+    if dest.resolve().is_relative_to(notices):
+        raise ValueError('output must be outside the notices directory')
+    notice_inventory = inventory(notices)
+    if not notice_inventory:
+        raise ValueError('reviewed third-party notices directory is empty')
+    stage(SOURCE, dest)
+    subprocess.run([sys.executable, '-I', '-m', 'PyInstaller', '--clean', '--noconfirm',
+                    '--distpath', str(dest / 'bundle'), '--workpath', str(dest / 'work'),
+                    str(dest / 'desktop.spec')], cwd=dest, timeout=1800, check=True)
+    app = dest / 'bundle' / APP
+    verify_x64_pe(app / (APP + '.exe'))
+    copy_regular(dest / 'LICENSE', app / 'LICENSE')
+    copy_regular(dest / 'INSTALL.md', app / 'README.txt')
+    for rel, expected in notice_inventory.items():
+        target = app / 'ThirdPartyNotices' / rel
+        copy_regular(notices / rel, target)
+        if digest(target) != expected:
+            raise RuntimeError('notice changed during build')
+    app_inventory = inventory(app)
+    subprocess.run([str(compiler), str(dest / 'installer.iss')], cwd=dest, timeout=900, check=True)
+    installer = dest / 'installer' / f'{APP}-{version(SOURCE)}-Windows-x64-Setup.exe'
+    if not installer.is_file() or installer.stat().st_size == 0:
+        raise RuntimeError('expected installer not produced')
+    if inventory(app) != app_inventory:
+        raise RuntimeError('bundle changed during installer build')
+    write_json(dest / 'build-manifest.json', {'mode': 'MONITOR_ONLY', 'versions': versions,
+               'compiler_sha256': digest(compiler), 'source_manifest_sha256': digest(dest / 'source-manifest.json'),
+               'bundle_files': app_inventory, 'installer': {'file': installer.name, 'sha256': digest(installer)},
+               'native_acceptance': 'NOT RUN', 'release': 'BLOCKED'})
+    return installer
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('output', type=Path, help='new, absent directory with existing parent')
+    p.add_argument('--stage-only', action='store_true')
+    p.add_argument('--iscc', type=Path)
+    p.add_argument('--notices', type=Path)
+    args = p.parse_args()
+    dest = args.output.absolute()
+    if args.stage_only:
+        if args.iscc or args.notices:
+            p.error('compiler/notices not used for stage-only')
+        print(stage(SOURCE, dest))
+    else:
+        if args.iscc is None or args.notices is None:
+            p.error('explicit --iscc and --notices required for native build')
+        print(build(dest, args.iscc, args.notices))
+
+
+if __name__ == '__main__':
+    main()

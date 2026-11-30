@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=69"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "nyx-sentinel"
+version = "0.0.18"
+description = "Nyx Sentinel M0.17 local-first network monitoring and isolated-lab enforcement development"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"
+authors = [{name = "Dietrich AI Labs"}]
+classifiers = ["Development Status :: 2 - Pre-Alpha", "Operating System :: Microsoft :: Windows", "Operating System :: POSIX :: Linux"]
+dependencies = ["psutil>=5.9,<9"]
+
+[project.scripts]
+nyx-sentinel = "nyx_sentinel.__main__:run"
+
+[tool.setuptools.packages.find]
+include = ["nyx_sentinel*"]
+
+[tool.setuptools.package-data]
+nyx_sentinel = ["assets/*.png", "assets/*.ico"]

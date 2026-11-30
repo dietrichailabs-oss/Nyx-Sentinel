@@ -1,0 +1,206 @@
+import ctypes as C
+import os
+import socket
+import threading
+import unittest
+from contextlib import contextmanager
+from unittest.mock import Mock, patch
+from nyx_sentinel import winpipe, windows_review
+from nyx_sentinel.review_broker import ReviewGeneration
+from nyx_sentinel.service_admission import AdmissionError, read_frame, write_frame
+from test_review_broker import make_plan
+
+SID = 'S-1-5-21-123-456-789-1001'
+OTHER = 'S-1-5-21-123-456-789-1002'
+ACL = [(0, 0, winpipe.SYSTEM_ACCESS, winpipe.SYSTEM_SID), (0, 0, winpipe.CLIENT_ACCESS, SID)]
+
+
+class PolicyTests(unittest.TestCase):
+    def test_canonical_sid(self):
+        for sid in (SID, 'S-1-12-1-4294967295-0-3-4'):
+            self.assertEqual(winpipe.account_sid(sid), sid)
+
+    def test_bad_sid(self):
+        for value in (None, 1, '', 'S-1-5-18', 'S-1-5-32-544', SID+';WD',
+                      'S-1-5-21-01-2-3-4', 'S-1-5-21-4294967296-2-3-4', SID+'\n', SID+'-1'):
+            with self.subTest(value=value), self.assertRaises(AdmissionError):
+                winpipe.account_sid(value)
+
+    def test_no_instance_right(self):
+        self.assertEqual(winpipe.CLIENT_ACCESS & (4 | 0x40000000 | 0x40000 | 0x80000), 0)
+        self.assertEqual(winpipe.pipe_sddl(SID), f'O:SYG:SYD:P(A;;0x1f01ff;;;SY)(A;;0x120103;;;{SID})')
+
+    def test_acl_exact(self):
+        winpipe.verify_pipe_acl(winpipe.SYSTEM_SID, True, ACL, SID)
+        for owner, protected, aces in ((SID, True, ACL), (winpipe.SYSTEM_SID, False, ACL),
+              (winpipe.SYSTEM_SID, True, ACL + [(0,0,1,OTHER)]),
+              (winpipe.SYSTEM_SID, True, [ACL[0], (0,0,winpipe.CLIENT_ACCESS|4,SID)]),
+              (winpipe.SYSTEM_SID, True, [ACL[0], (0,0,winpipe.CLIENT_ACCESS,OTHER)]),
+              (winpipe.SYSTEM_SID, True, [ACL[0], (0,16,winpipe.CLIENT_ACCESS,SID)]),
+              (winpipe.SYSTEM_SID, True, [])):
+            with self.subTest(owner=owner, aces=aces), self.assertRaises(AdmissionError):
+                winpipe.verify_pipe_acl(owner, protected, aces, SID)
+
+    def test_bad_deadlines(self):
+        for t in (True, 0, -1, float('nan'), 31, '1'):
+            with self.assertRaises(AdmissionError): winpipe._deadline(t)
+
+    def test_expired_deadline(self):
+        with self.assertRaises(TimeoutError): winpipe._remaining(0)
+
+    def test_native_guard(self):
+        with patch.object(winpipe.os, 'name', 'posix'):
+            with self.assertRaises(AdmissionError): winpipe._Api()
+
+
+class AdapterTests(unittest.TestCase):
+    def api(self):
+        api = Mock()
+        api.process_sid.return_value = SID
+        api.CreateFileW.return_value = 123
+        api.checked_handle.side_effect = lambda x:x
+        return api
+
+    def test_client_no_write_before_auth(self):
+        api = self.api(); api.authenticate_pipe.side_effect = AdmissionError('bad ACL')
+        with patch.object(winpipe, '_Api', return_value=api), self.assertRaises(AdmissionError):
+            with winpipe.connect(SID): self.fail('untrusted stream exposed')
+        api.CloseHandle.assert_called_once_with(123)
+        api.SetNamedPipeHandleState.assert_not_called(); api.WriteFile.assert_not_called()
+
+    def test_client_pins_identity_and_access(self):
+        api = self.api()
+        with patch.object(winpipe, '_Api', return_value=api):
+            with winpipe.connect(SID) as stream:
+                self.assertIsNone(stream.peer_sid)
+        api.CreateFileW.assert_called_once_with(winpipe.PIPE_NAME, winpipe.CLIENT_ACCESS, 0, None, 3, 0x110000, None)
+        api.authenticate_pipe.assert_called_once_with(123, SID)
+        api.CloseHandle.assert_called_once_with(123)
+
+    def test_wrong_client_never_opens(self):
+        api = self.api(); api.process_sid.return_value = OTHER
+        with patch.object(winpipe, '_Api', return_value=api), self.assertRaises(AdmissionError):
+            with winpipe.connect(SID): pass
+        api.CreateFileW.assert_not_called()
+
+    def test_server_requires_system_no_elevation(self):
+        api = self.api()
+        with patch.object(winpipe, '_Api', return_value=api), self.assertRaises(AdmissionError):
+            with winpipe.listen(SID): pass
+        api.CreateNamedPipeW.assert_not_called()
+
+    def test_server_fixed_local_single_instance_and_cleanup(self):
+        api = self.api(); api.process_sid.return_value = winpipe.SYSTEM_SID
+        api.CreateNamedPipeW.return_value = 456; api.ConnectNamedPipe.return_value = 0
+        with patch.object(winpipe, '_Api', return_value=api), patch.object(C,'get_last_error', return_value=535, create=True):
+            with winpipe.listen(SID) as stream:
+                self.assertEqual(stream.peer_sid,SID)
+        args=api.CreateNamedPipeW.call_args.args
+        self.assertEqual(args[:7],(winpipe.PIPE_NAME,0x80003,0x9,1,8192,8192,0))
+        self.assertFalse(args[7]._obj.bInheritHandle)
+        api.authenticate_pipe.assert_called_once_with(456,SID)
+        api.CloseHandle.assert_called_once_with(456)
+
+    def test_server_bad_security_closes_without_accept(self):
+        api = self.api(); api.process_sid.return_value = winpipe.SYSTEM_SID
+        api.CreateNamedPipeW.return_value=456
+        api.authenticate_pipe.side_effect=AdmissionError('bad ACL')
+        with patch.object(winpipe,'_Api',return_value=api), self.assertRaises(AdmissionError):
+            with winpipe.listen(SID): self.fail('unauthenticated server')
+        api.ConnectNamedPipe.assert_not_called()
+        api.CloseHandle.assert_called_once_with(456)
+
+    def test_stream_expired_no_native_io(self):
+        api=self.api(); stream=winpipe._Stream(api,123,0)
+        with self.assertRaises(TimeoutError): stream.recv(1)
+        with self.assertRaises(TimeoutError): stream.sendall(b'x')
+        api.ReadFile.assert_not_called(); api.WriteFile.assert_not_called()
+
+    def test_peer_checked_for_each_read(self):
+        api = self.api(); api.peer_sid.side_effect = [SID, OTHER]
+        def read(_handle, buf, n, count, _overlap):
+            C.memmove(buf,b'x',1); count._obj.value=1; return 1
+        api.ReadFile.side_effect = read
+        stream = winpipe._Stream(api, 123, winpipe._deadline(1), peer_sid=SID)
+        self.assertEqual(stream.recv(1),b'x')
+        with self.assertRaises(AdmissionError): stream.recv(1)
+        self.assertEqual(api.peer_sid.call_count,2)
+
+    def test_partial_writes(self):
+        api = self.api(); sent = bytearray()
+        def write(_handle, buf, n, count, _overlap):
+            sent.extend(buf.raw[:1]); count._obj.value=1; return 1
+        api.WriteFile.side_effect = write
+        stream = winpipe._Stream(api,123,winpipe._deadline(1))
+        stream.sendall(b'abc'); self.assertEqual(sent,b'abc')
+
+    def test_invalid_input_never_connects(self):
+        with patch.object(winpipe,'connect') as connect:
+            for kw in ({'client_sid':OTHER,'digest':'bad'}, {'client_sid':'bad','digest':'a'*64},
+                       {'client_sid':SID,'digest':'a'*64,'exercise_review':1}):
+                with self.assertRaises(AdmissionError): windows_review.inspect(**kw)
+            connect.assert_not_called()
+
+
+class ProtocolTests(unittest.TestCase):
+    def exchange(self, fn, *, expected_errors=()):
+        gen = ReviewGeneration(make_plan(), client_uid=0)
+        a,b = socket.socketpair(); a.settimeout(2); b.settimeout(2)
+        errors = []
+        def server():
+            with b:
+                try: windows_review._serve_authenticated(b,gen)
+                except Exception as e: errors.append(e)
+        t=threading.Thread(target=server); t.start()
+        try:
+            with a: result=fn(a,gen)
+        finally:
+            t.join(3)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(tuple(type(e) for e in errors),expected_errors)
+        return result,gen.state
+
+    def test_status(self):
+        result,state=self.exchange(lambda s,g:windows_review._client_exchange(s,g.digest,False))
+        self.assertEqual((result.state,state),('READY_FOR_REVIEW','READY_FOR_REVIEW'))
+        self.assertIsNone(result.challenge)
+
+    def test_review_cancel(self):
+        result,state=self.exchange(lambda s,g:windows_review._client_exchange(s,g.digest,True))
+        self.assertEqual((result.state,state),('CANCELLED','CANCELLED'))
+
+    def test_wrong_digest(self):
+        def client(s,g):
+            with self.assertRaises(AdmissionError): windows_review._client_exchange(s,'f'*64,True)
+        _,state=self.exchange(client)
+        self.assertEqual(state,'READY_FOR_REVIEW')
+
+    def test_no_activate(self):
+        def client(s,g):
+            write_frame(s,{'op':'activate'})
+            self.assertEqual(s.recv(1),b'')
+        _,state=self.exchange(client,expected_errors=(AdmissionError,))
+        self.assertEqual(state,'READY_FOR_REVIEW')
+
+    def test_truncated_request(self):
+        def client(s,g): s.sendall(b'\x00\x00'); s.shutdown(socket.SHUT_WR)
+        self.exchange(client,expected_errors=(AdmissionError,))
+
+    def test_disconnect_cancels_review(self):
+        import json
+        def client(s,g):
+            write_frame(s,{'op':'status'}); status=json.loads(read_frame(s))
+            write_frame(s,{'op':'review','digest':g.digest,'challenge':status['challenge']})
+            self.assertEqual(json.loads(read_frame(s))['state'],'REVIEWED_INACTIVE')
+        _,state=self.exchange(client)
+        self.assertEqual(state,'CANCELLED')
+
+    def test_cross_generation_replay(self):
+        gen=ReviewGeneration(make_plan(),client_uid=0); stale=gen.open(0);gen.close(stale)
+        def client(s,g):
+            write_frame(s,{'op':'review','digest':g.digest,'challenge':stale}); self.assertEqual(s.recv(1),b'')
+        _,state=self.exchange(client,expected_errors=(AdmissionError,))
+        self.assertEqual(state,'READY_FOR_REVIEW')
+
+
+if __name__ == '__main__': unittest.main()

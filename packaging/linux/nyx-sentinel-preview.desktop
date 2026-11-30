@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Nyx Sentinel (Engineering Preview)
+Comment=Observe network activity; firewall enforcement unavailable
+Exec=/usr/bin/nyx-sentinel-preview gui
+Icon=nyx-sentinel-preview
+Terminal=false
+Categories=Network;Monitor;
+StartupNotify=true

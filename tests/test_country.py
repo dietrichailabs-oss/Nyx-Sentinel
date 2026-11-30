@@ -1,0 +1,120 @@
+"""Offline country admission and staging regression tests; no network or firewall."""
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import json
+import unittest
+from unittest.mock import patch
+from nyx_sentinel.country import (CountryError, CountryStore, check_code,
+                                  parse_country, source_url)
+from nyx_sentinel.window_chrome import colorref
+
+
+def example(*, code="US", v4=None, v6=None):
+    return json.dumps({
+        "country": "Example country", "countryCode": code,
+        "prefixes": {"ipv4": v4 if v4 is not None else ["8.8.8.0/24"],
+                     "ipv6": v6 if v6 is not None else ["2606:4700:4700::/48"]},
+    }).encode("utf-8")
+
+
+class CountryTests(unittest.TestCase):
+    def test_iso_country_identity_and_closed_url(self):
+        self.assertEqual(source_url("us"),
+                         "https://raw.githubusercontent.com/ipverse/geo-ip-blocks/master/country/us/us.json")
+        self.assertEqual(check_code("GB"), "GB")
+        for bad in ("X", "../us", "ZZ", "us?x=1", "US/", ""):
+            with self.subTest(code=bad), self.assertRaises(CountryError):
+                check_code(bad)
+
+    def test_ipv4_ipv6_and_matching(self):
+        feed = parse_country(example(), "US")
+        self.assertEqual((len(feed.ipv4), len(feed.ipv6)), (1, 1))
+        self.assertEqual(feed.count, 2)
+        self.assertEqual(len(feed.index().lookup("8.8.8.8")), 1)
+        self.assertEqual(len(feed.index().lookup("2606:4700:4700::1")), 1)
+        self.assertEqual(feed.index().lookup("9.9.9.9"), ())
+
+    def test_ignore_protected_ranges_and_never_stage_local(self):
+        feed = parse_country(example(v4=["10.0.0.0/8", "127.0.0.0/8", "8.8.8.0/24"],
+                                     v6=["fc00::/32", "2606:4700:4700::/48"]), "US")
+        self.assertEqual(feed.discarded, 3)
+        self.assertEqual(feed.index().lookup("10.1.0.5"), ())
+        self.assertEqual(feed.index().lookup("fc00::1"), ())
+        self.assertEqual(len(feed.index().lookup("8.8.8.8")), 1)
+
+    def test_wrong_country_fails(self):
+        with self.assertRaises(CountryError):
+            parse_country(example(code="CA"), "US")
+
+    def test_malformed_broad_and_family_mismatch(self):
+        samples = (
+            example(v4=["0.0.0.0/0"]),
+            example(v4=["1.0.0.0/7"]),
+            example(v6=["::/0"]),
+            example(v4=["8.8.8.1/24"]),
+            example(v4=["2606:4700::/32"]),
+            example(v6=["8.8.8.0/24"]),
+            example(v4=["not-an-ip"]),
+        )
+        for raw in samples:
+            with self.subTest(raw=raw[:80]), self.assertRaises(CountryError):
+                parse_country(raw, "US")
+        with self.assertRaises(CountryError):
+            parse_country(b'{"countryCode":"US","countryCode":"CA","prefixes":{}}', "US")
+
+    def test_atomic_last_good_survives_invalid_update(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            previous = store.put("US", example())
+            with self.assertRaises(CountryError):
+                store.put("US", example(code="CA"))
+            saved = store.get("US")
+            self.assertEqual(saved.digest, previous.digest)
+            self.assertEqual(saved.count, previous.count)
+
+    def test_corrupt_cached_list_rejected(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            store.put("US", example())
+            path = Path(directory) / "us.json"
+            saved = json.loads(path.read_text())
+            saved["ipv4"] = ["0.0.0.0/0"]
+            path.write_text(json.dumps(saved))
+            with self.assertRaises(CountryError):
+                store.get("US")
+
+    def test_staged_policy_is_inactive_and_requires_validated_data(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            with self.assertRaises(CountryError):
+                store.set_staged(["US"])
+            store.put("US", example())
+            self.assertEqual(store.set_staged(["US", "US"]), ("US",))
+            self.assertEqual(store.staged(), ("US",))
+            persisted = json.loads((Path(directory) / "staged.json").read_text())
+            self.assertEqual(persisted["active"], False)
+            self.assertEqual(persisted["mode"], "monitor_only")
+            store.set_staged([])
+            self.assertEqual(store.staged(), ())
+
+    def test_country_prefix_deduplication(self):
+        feed = parse_country(example(v4=["8.8.8.0/25", "8.8.8.128/25", "8.8.8.0/24"]), "US")
+        self.assertEqual(feed.ipv4, ("8.8.8.0/24",))
+
+    def test_failed_download_never_overwrites_last_good(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            original = store.put("US", example())
+            with patch("nyx_sentinel.country.download_country", side_effect=OSError("offline")):
+                with self.assertRaises(OSError):
+                    store.refresh("US")
+            self.assertEqual(store.get("US").digest, original.digest)
+
+    def test_win32_native_titlebar_color_value(self):
+        self.assertEqual(colorref("#112233"), 0x332211)
+        with self.assertRaises(ValueError):
+            colorref("not-a-color")
+
+
+if __name__ == "__main__":
+    unittest.main()

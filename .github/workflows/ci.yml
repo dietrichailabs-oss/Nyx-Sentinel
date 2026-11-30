@@ -1,0 +1,107 @@
+name: Sentinel engineering native acceptance
+on:
+  push:
+    branches: [engineering/m0.17-native-ci]
+  pull_request:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Offline regression suite (no activation)
+        run: python -m unittest discover -s tests -v
+  windows-wfp-compile:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Compile only; do not execute or install helpers
+        shell: pwsh
+        run: |
+          $cmake = (Get-Command cmake.exe -ErrorAction Stop).Source
+          $out = Join-Path $env:RUNNER_TEMP 'sentinel-wfp'
+          python tools/build_wfp_native.py . $out --cmake $cmake
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Get-Content (Join-Path $out 'build-result.json')
+      - name: Retain compile evidence (no binaries)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-wfp-compile-evidence
+          path: |
+            ${{ runner.temp }}/sentinel-wfp/*.json
+            ${{ runner.temp }}/sentinel-wfp/*.log
+          if-no-files-found: warn
+          retention-days: 7
+  linux-native-lab:
+    # Never run privileged tests on a pull request or arbitrary branch/fork.
+    if: github.event_name == 'push' && github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/m0.17-native-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        trial: [traffic, crash-in, crash-out]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Admit disposable hosted runner and existing prerequisites
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          # No package installation, service startup, or ambient firewall command.
+          command -v nft
+          command -v ip
+          test -x /usr/bin/python3
+          test -x /usr/bin/unshare
+          sudo -n true
+      - name: Run existing guarded lab (explicit authorized administrator)
+        shell: bash
+        env:
+          TRIAL: ${{ matrix.trial }}
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          mkdir -p "$RUNNER_TEMP/sentinel-evidence"
+          case "$TRIAL" in
+            traffic) args=(--traffic) ;;
+            crash-in) args=(--crash-lease in) ;;
+            crash-out) args=(--crash-lease out) ;;
+            *) exit 2 ;;
+          esac
+          set +e
+          sudo -n /bin/sh tools/linux_native_acceptance.sh --authorized-disposable-host "${args[@]}" 2>&1 | tee "$RUNNER_TEMP/sentinel-evidence/lab.txt"
+          rc=${PIPESTATUS[0]}
+          set -e
+          printf '%s\n' "$rc" > "$RUNNER_TEMP/sentinel-evidence/exit-code.txt"
+          exit "$rc"
+      - name: Retain isolated lab evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-native-${{ matrix.trial }}-evidence
+          path: ${{ runner.temp }}/sentinel-evidence/
+          if-no-files-found: warn
+          retention-days: 7

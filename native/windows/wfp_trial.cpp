@@ -1,0 +1,290 @@
+// Nyx Sentinel experimental isolated-lab WFP backend. No custom driver.
+// Build with the Windows SDK. Do not run on a production host.
+#define WIN32_LEAN_AND_MEAN
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#include <windows.h>
+#include <initguid.h>
+#include <fwpmu.h>
+#include <rpc.h>
+#include <objbase.h>
+#include <array>
+#include <cstring>
+#include <cstdio>
+#include <memory>
+#include <iostream>
+#include <sstream>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <set>
+
+struct Prefix {
+    int family;
+    unsigned length;
+    std::array<unsigned char, 16> bytes{};
+};
+struct Rule { bool inbound; Prefix prefix; GUID key{}; UINT64 id = 0; };
+
+static Prefix parse_prefix(const std::string& s) {
+    auto slash = s.find('/');
+    if (slash == std::string::npos || s.size() > 65 || s.find('/', slash+1) != std::string::npos)
+        throw std::runtime_error("invalid CIDR");
+    auto address = s.substr(0, slash), bits = s.substr(slash+1);
+    if (bits.empty() || bits.size() > 3 || bits.find_first_not_of("0123456789") != std::string::npos)
+        throw std::runtime_error("invalid prefix length");
+    Prefix p{};
+    p.family = address.find(':') == std::string::npos ? AF_INET : AF_INET6;
+    p.length = static_cast<unsigned>(std::stoul(bits));
+    unsigned maxbits = p.family == AF_INET ? 32 : 128;
+    if (p.length > maxbits || InetPtonA(p.family, address.c_str(), p.bytes.data()) != 1)
+        throw std::runtime_error("invalid IP network");
+    for (unsigned i = p.length; i < maxbits; ++i)
+        if (p.bytes[i/8] & (0x80u >> (i%8))) throw std::runtime_error("noncanonical host bits");
+    return p;
+}
+static bool overlaps(const Prefix& a, const Prefix& b) {
+    if (a.family != b.family) return false;
+    unsigned n = a.length < b.length ? a.length : b.length;
+    for (unsigned i = 0; i < n; ++i)
+        if ((a.bytes[i/8] ^ b.bytes[i/8]) & (0x80u >> (i%8))) return false;
+    return true;
+}
+static void check_block(const Prefix& p) {
+    // Defense in depth: only small, globally routable trial blocks. The
+    // administrator must also approve the planner's full essential inventory.
+    if (p.length < (p.family == AF_INET ? 8u : 28u)) throw std::runtime_error("broad CIDR");
+    static const char* protected_ranges[] = {
+        "0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8", "169.254.0.0/16",
+        "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24", "192.168.0.0/16", "198.18.0.0/15",
+        "198.51.100.0/24", "203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+        "::/128", "::1/128", "::ffff:0:0/96", "fc00::/7", "fe80::/10", "ff00::/8", "2001:db8::/32"
+    };
+    for (auto text : protected_ranges)
+        if (overlaps(p, parse_prefix(text))) throw std::runtime_error("protected network overlap");
+    if (p.family == AF_INET6 && (p.bytes[0] & 0xe0u) != 0x20u)
+        throw std::runtime_error("IPv6 lab trial requires global unicast");
+}
+static void check(DWORD e, const char* operation) {
+    if (e != ERROR_SUCCESS) {
+        std::cerr << operation << " failed: 0x" << std::hex << e << std::dec << '\n';
+        throw std::runtime_error(operation);
+    }
+}
+struct Session {
+    HANDLE handle = nullptr;
+    bool transaction = false;
+    ~Session() {
+        if (handle) {
+            if (transaction) FwpmTransactionAbort0(handle);
+            DWORD e = FwpmEngineClose0(handle);
+            if (e != ERROR_SUCCESS) std::cerr << "Session close reported an error; process exit triggers dynamic cleanup\n";
+        }
+    }
+};
+// WFP-owned memory has a separate allocator. A successful lookup with a
+// null result is uncertainty, not absence. Only type-specific NOT_FOUND
+// codes prove absence in the read transaction.
+struct WfpFree {
+    template<typename T> void operator()(T* value) const noexcept {
+        void* memory = value;
+        if (memory) FwpmFreeMemory0(&memory);
+    }
+};
+static std::string key_text(const GUID& key) {
+    char text[37]{};
+    const int n = std::snprintf(text, sizeof(text),
+        "%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x",
+        static_cast<unsigned long>(key.Data1), unsigned(key.Data2), unsigned(key.Data3),
+        unsigned(key.Data4[0]), unsigned(key.Data4[1]), unsigned(key.Data4[2]),
+        unsigned(key.Data4[3]), unsigned(key.Data4[4]), unsigned(key.Data4[5]),
+        unsigned(key.Data4[6]), unsigned(key.Data4[7]));
+    if (n != 36) throw std::runtime_error("GUID serialization failed");
+    return text;
+}
+static void require_absence(HANDLE engine, const GUID& sublayer, const std::vector<Rule>& rules) {
+    for (const auto& rule : rules) {
+        FWPM_FILTER0* raw = nullptr;
+        DWORD result = FwpmFilterGetByKey0(engine, &rule.key, &raw);
+        std::unique_ptr<FWPM_FILTER0, WfpFree> filter(raw);
+        if (result != static_cast<DWORD>(FWP_E_FILTER_NOT_FOUND) || filter)
+            throw std::runtime_error("filter absence not established");
+    }
+    FWPM_SUBLAYER0* raw = nullptr;
+    DWORD result = FwpmSubLayerGetByKey0(engine, &sublayer, &raw);
+    std::unique_ptr<FWPM_SUBLAYER0, WfpFree> layer(raw);
+    if (result != static_cast<DWORD>(FWP_E_SUBLAYER_NOT_FOUND) || layer)
+        throw std::runtime_error("sublayer absence not established");
+}
+static const GUID& rule_layer(const Rule& rule) {
+    if (rule.prefix.family == AF_INET)
+        return rule.inbound ? FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4 : FWPM_LAYER_ALE_AUTH_CONNECT_V4;
+    return rule.inbound ? FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V6 : FWPM_LAYER_ALE_AUTH_CONNECT_V6;
+}
+static UINT32 v4_address(const Prefix& p) {
+    return (UINT32(p.bytes[0]) << 24) | (UINT32(p.bytes[1]) << 16) |
+           (UINT32(p.bytes[2]) << 8) | p.bytes[3];
+}
+static UINT32 v4_mask(const Prefix& p) {
+    return p.length ? (0xffffffffu << (32-p.length)) : 0u;
+}
+static void verify_known_objects(HANDLE engine, const GUID& sublayer, const std::vector<Rule>& rules) {
+    FWPM_SUBLAYER0* raw_layer = nullptr;
+    DWORD result = FwpmSubLayerGetByKey0(engine, &sublayer, &raw_layer);
+    std::unique_ptr<FWPM_SUBLAYER0, WfpFree> layer(raw_layer);
+    check(result, "read back sublayer");
+    if (!layer || !IsEqualGUID(layer->subLayerKey, sublayer) || layer->flags != 0 ||
+        layer->providerKey || layer->providerData.size != 0 || layer->weight != 0x0100)
+        throw std::runtime_error("sublayer readback mismatch");
+    for (const auto& rule : rules) {
+        FWPM_FILTER0* raw_filter = nullptr;
+        result = FwpmFilterGetByKey0(engine, &rule.key, &raw_filter);
+        std::unique_ptr<FWPM_FILTER0, WfpFree> filter(raw_filter);
+        check(result, "read back filter");
+        if (!filter || !IsEqualGUID(filter->filterKey, rule.key) || filter->filterId != rule.id ||
+            !IsEqualGUID(filter->subLayerKey, sublayer) || !IsEqualGUID(filter->layerKey, rule_layer(rule)) ||
+            filter->flags != 0 || filter->providerKey || filter->providerData.size != 0 ||
+            filter->rawContext != 0 || filter->action.type != FWP_ACTION_BLOCK ||
+            filter->numFilterConditions != 1 || !filter->filterCondition)
+            throw std::runtime_error("filter readback mismatch");
+        const auto& condition = filter->filterCondition[0];
+        if (!IsEqualGUID(condition.fieldKey, FWPM_CONDITION_IP_REMOTE_ADDRESS) ||
+            condition.matchType != FWP_MATCH_EQUAL)
+            throw std::runtime_error("condition readback mismatch");
+        const auto& p = rule.prefix;
+        const auto& value = condition.conditionValue;
+        if (p.family == AF_INET) {
+            if (value.type != FWP_V4_ADDR_MASK || !value.v4AddrMask ||
+                value.v4AddrMask->addr != v4_address(p) || value.v4AddrMask->mask != v4_mask(p))
+                throw std::runtime_error("IPv4 readback mismatch");
+        } else if (value.type != FWP_V6_ADDR_MASK || !value.v6AddrMask ||
+                   value.v6AddrMask->prefixLength != p.length ||
+                   std::memcmp(value.v6AddrMask->addr, p.bytes.data(), 16) != 0) {
+            throw std::runtime_error("IPv6 readback mismatch");
+        }
+    }
+}
+static void observe(const GUID& sublayer, const std::vector<Rule>& rules, bool absent) {
+    // Separate non-owning session, read-only transaction; never deletes objects.
+    Session observer;
+    FWPM_SESSION0 session{};
+    session.txnWaitTimeoutInMSec = 5000;
+    check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &observer.handle), "open observer");
+    check(FwpmTransactionBegin0(observer.handle, FWPM_TXN_READ_ONLY), "begin read-only inventory");
+    observer.transaction = true;
+    if (absent) require_absence(observer.handle, sublayer, rules);
+    else verify_known_objects(observer.handle, sublayer, rules);
+    check(FwpmTransactionCommit0(observer.handle), "finish read-only inventory");
+    observer.transaction = false;
+    check(FwpmEngineClose0(observer.handle), "close observer");
+    observer.handle = nullptr;
+}
+static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
+    FWPM_FILTER0 filter{};
+    FWPM_FILTER_CONDITION0 condition{};
+    FWP_V4_ADDR_AND_MASK v4{};
+    FWP_V6_ADDR_AND_MASK v6{};
+    wchar_t title[] = L"Nyx Sentinel isolated trial block";
+    filter.displayData.name = title;
+    filter.filterKey = rule.key;
+    filter.layerKey = rule_layer(rule);
+    filter.subLayerKey = sublayer;
+    filter.action.type = FWP_ACTION_BLOCK;
+    filter.weight.type = FWP_EMPTY;
+    filter.numFilterConditions = 1;
+    filter.filterCondition = &condition;
+    condition.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+    condition.matchType = FWP_MATCH_EQUAL;
+    const Prefix& p = rule.prefix;
+    if (p.family == AF_INET) {
+        v4.addr = v4_address(p);
+        v4.mask = v4_mask(p);
+        condition.conditionValue.type = FWP_V4_ADDR_MASK;
+        condition.conditionValue.v4AddrMask = &v4;
+    } else {
+        std::memcpy(v6.addr, p.bytes.data(), 16);
+        v6.prefixLength = static_cast<UINT8>(p.length);
+        condition.conditionValue.type = FWP_V6_ADDR_MASK;
+        condition.conditionValue.v6AddrMask = &v6;
+    }
+    // No permit, callout, boot-time, persistent, or clear-action-right flags.
+    check(FwpmFilterAdd0(engine, &filter, nullptr, &rule.id), "FwpmFilterAdd0");
+    if (!rule.id) throw std::runtime_error("invalid returned filter ID");
+}
+int main(int argc, char** argv) {
+    try {
+        if (argc != 2 || std::string(argv[1]) != "--isolated-lab")
+            throw std::runtime_error("manual isolated-lab confirmation required");
+        // Read from a trusted local administrator's reviewed plan; never from GUI IPC.
+        std::string magic, dir, text, extra;
+        unsigned lease = 0, count = 0;
+        if (!(std::cin >> magic >> lease >> count) || magic != "NYX_SENTINEL_LAB_V2" ||
+            lease < 5 || lease > 300 || count < 1 || count > 4096)
+            throw std::runtime_error("invalid bounded trial header");
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2,2), &wsa) != 0) throw std::runtime_error("WSAStartup");
+        std::vector<Rule> rules;
+        std::set<std::pair<std::string,std::string>> seen;
+        for (unsigned i = 0; i < count; ++i) {
+            if (!(std::cin >> dir >> text) || (dir != "in" && dir != "out") || !seen.emplace(dir,text).second)
+                throw std::runtime_error("invalid or duplicate rule");
+            auto p = parse_prefix(text);
+            check_block(p);
+            rules.push_back({dir == "in", p});
+        }
+        if (std::cin >> extra) throw std::runtime_error("trailing plan data");
+        Session engine;
+        FWPM_SESSION0 session{};
+        wchar_t session_name[] = L"Nyx Sentinel isolated lab dynamic session";
+        session.displayData.name = session_name;
+        session.flags = FWPM_SESSION_FLAG_DYNAMIC;
+        session.txnWaitTimeoutInMSec = 5000;
+        check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &engine.handle), "FwpmEngineOpen0");
+        check(FwpmTransactionBegin0(engine.handle, 0), "FwpmTransactionBegin0");
+        engine.transaction = true;
+        FWPM_SUBLAYER0 layer{};
+        if (FAILED(CoCreateGuid(&layer.subLayerKey))) throw std::runtime_error("CoCreateGuid");
+        std::set<std::string> keys{key_text(layer.subLayerKey)};
+        for (auto& rule : rules) {
+            if (FAILED(CoCreateGuid(&rule.key)) || !keys.insert(key_text(rule.key)).second)
+                throw std::runtime_error("filter key generation failed");
+        }
+        require_absence(engine.handle, layer.subLayerKey, rules);
+        std::cout << "WFP_V2_SUBLAYER " << key_text(layer.subLayerKey) << '\n';
+        for (const auto& rule : rules)
+            std::cout << "WFP_V2_FILTER_KEY " << key_text(rule.key) << '\n';
+        std::cout << std::flush;
+        if (!std::cout) throw std::runtime_error("planned key evidence output failed before mutation");
+        wchar_t layer_name[] = L"Nyx Sentinel isolated lab sublayer";
+        layer.displayData.name = layer_name;
+        layer.weight = 0x0100;
+        check(FwpmSubLayerAdd0(engine.handle, &layer, nullptr), "FwpmSubLayerAdd0");
+        std::set<UINT64> ids;
+        for (auto& rule : rules) {
+            add_rule(engine.handle, layer.subLayerKey, rule);
+            if (!ids.insert(rule.id).second) throw std::runtime_error("duplicate returned filter ID");
+        }
+        // Count verification time against the lease, rather than extending it.
+        const ULONGLONG deadline = GetTickCount64() + ULONGLONG(lease) * 1000u;
+        check(FwpmTransactionCommit0(engine.handle), "FwpmTransactionCommit0");
+        engine.transaction = false;
+        observe(layer.subLayerKey, rules, false);
+        for (const auto& rule : rules)
+            std::cout << "WFP_V2_FILTER_READBACK " << key_text(rule.key) << ' ' << rule.id << '\n';
+        const ULONGLONG now = GetTickCount64();
+        if (now >= deadline) throw std::runtime_error("lease elapsed during commit/inventory");
+        std::cout << "WFP_V2_COMMITTED " << rules.size() << " lease=" << lease << "s\n" << std::flush;
+        // Re-evaluate after output; do not add verification time to the lease.
+        const ULONGLONG after_output = GetTickCount64();
+        if (after_output < deadline) Sleep(static_cast<DWORD>(deadline - after_output));
+        check(FwpmEngineClose0(engine.handle), "FwpmEngineClose0");
+        engine.handle = nullptr;
+        observe(layer.subLayerKey, rules, true);
+        WSACleanup();
+        std::cout << "WFP_V2_ABSENT " << key_text(layer.subLayerKey) << ' ' << rules.size() << '\n';
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "TRIAL_STOP: " << e.what() << '\n';
+        return 2;
+    }
+}

@@ -1,0 +1,31 @@
+[Unit]
+Description=Nyx Sentinel explicitly started inactive review preview
+Documentation=file:/usr/share/doc/nyx-sentinel-review-preview/README.md
+
+[Service]
+Type=exec
+User=root
+Group=root
+ExecStart=/usr/bin/python3 -I -B -S /usr/lib/nyx-sentinel-review-preview/entry.py
+Restart=no
+RuntimeMaxSec=310s
+TimeoutStopSec=5s
+KillMode=control-group
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=CAP_CHOWN
+AmbientCapabilities=
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/nyx-sentinel-review
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+RestrictNamespaces=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes

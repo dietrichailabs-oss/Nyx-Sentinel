@@ -1,0 +1,110 @@
+"""One-shot Windows review trial, no native firewall activation or service install."""
+from __future__ import annotations
+import argparse
+from dataclasses import asdict
+import json
+from pathlib import Path
+import re
+import sys
+import struct
+from . import winpipe
+from .lab_control import load_approved_plan
+from .review_broker import ReviewGeneration
+from .review_client import ReviewResult, parse_response
+from .service_admission import AdmissionError, MAX_MESSAGE, MAX_REQUESTS_PER_SESSION, _read_exact, read_frame, write_frame
+
+
+def _digest(value):
+    if type(value) is not str or not re.fullmatch('[a-f0-9]{64}', value):
+        raise AdmissionError('explicit approved policy SHA-256 required')
+    return value
+
+
+def _serve_authenticated(stream, generation):
+    # The Windows stream authenticates the SID on EACH successful read. The
+    # constant UID is an internal adapter slot, never an OS credential claim.
+    token = None
+    try:
+        for _ in range(MAX_REQUESTS_PER_SESSION):
+            first = stream.recv(1)
+            if not first:
+                break  # orderly EOF between frames
+            length, = struct.unpack('!I', first + _read_exact(stream, 3))
+            if not 0 < length <= MAX_MESSAGE:
+                raise AdmissionError('invalid frame length')
+            raw = _read_exact(stream, length)
+            if token is None:
+                token = generation.open(0)
+            response = generation.handle(token, raw)
+            write_frame(stream, response)
+            if response['state'] in ('CANCELLED', 'EXPIRED'):
+                # Avoid unbounded FlushFileBuffers and leave the reply readable
+                # until the client disconnects, sends unexpected data or times out.
+                if stream.recv(1):
+                    raise AdmissionError('unexpected bytes after terminal response')
+                break
+    finally:
+        if token is not None:
+            generation.close(token)
+
+
+def serve_once(plan, *, client_sid, accept_timeout=15, session_timeout=2):
+    sid = winpipe.account_sid(client_sid)
+    generation = ReviewGeneration(plan, client_uid=0)
+    with winpipe.listen(sid, accept_timeout=accept_timeout, session_timeout=session_timeout) as stream:
+        _serve_authenticated(stream, generation)
+    return generation.state
+
+
+def _client_exchange(stream, digest, exercise_review):
+    def request(obj, state, previous=None):
+        write_frame(stream, obj)
+        return parse_response(read_frame(stream), digest=digest, expected_state=state, previous=previous)
+    status = request({'op':'status'}, 'READY_FOR_REVIEW')
+    if not exercise_review:
+        return ReviewResult(status.state, status.digest, status.prefix_count, status.lease_seconds)
+    review = request({'op':'review', 'digest':digest, 'challenge':status.challenge}, 'REVIEWED_INACTIVE', status)
+    return request({'op':'cancel'}, 'CANCELLED', review)
+
+
+def inspect(*, client_sid, digest, exercise_review=False, timeout=1.5):
+    sid = winpipe.account_sid(client_sid)
+    _digest(digest)
+    if type(exercise_review) is not bool:
+        raise AdmissionError('explicit review choice required')
+    with winpipe.connect(sid, timeout=timeout) as stream:
+        return _client_exchange(stream, digest, exercise_review)
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__)
+    sub = p.add_subparsers(dest='command', required=True)
+    server = sub.add_parser('serve-once')
+    client = sub.add_parser('inspect')
+    for cmd in (server, client):
+        cmd.add_argument('--client-sid', required=True)
+        cmd.add_argument('--digest', required=True)
+    server.add_argument('--plan', required=True, type=Path)
+    client.add_argument('--exercise-review', action='store_true')
+    a = p.parse_args(argv)
+    try:
+        _digest(a.digest)
+        winpipe.account_sid(a.client_sid)
+        if sys.platform != 'win32':
+            raise AdmissionError('native Windows host required')
+        if a.command == 'serve-once':
+            # Administrator-provisioned file and independently approved digest.
+            # No client-supplied path. Review only; production file ACL checks pending.
+            plan = load_approved_plan(a.plan, a.digest)
+            result = {'state': serve_once(plan, client_sid=a.client_sid), 'mode':'OFFLINE_REVIEW_ONLY', 'firewall_active':False}
+        else:
+            result = asdict(inspect(client_sid=a.client_sid, digest=a.digest, exercise_review=a.exercise_review))
+        print(json.dumps(result))
+        return 0
+    except (OSError, ValueError) as exc:
+        print(f'Windows review STOP: {exc}', file=sys.stderr)
+        return 2
+
+
+if __name__ == '__main__':
+    raise SystemExit(main())

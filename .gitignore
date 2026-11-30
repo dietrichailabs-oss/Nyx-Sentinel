@@ -1,0 +1,21 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+build/
+dist/
+.coverage
+*.sqlite3
+*.db
+*.feed
+.pytest_cache/
+
+# Local engineering outputs must not be published with development source.
+/artifacts/
+/evidence/
+*.deb
+*.exe
+*.msi
+*.pfx
+*.pem
+.env

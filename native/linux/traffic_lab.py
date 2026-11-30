@@ -1,0 +1,348 @@
+"""Engineering traffic proof: two temporary, disconnected Linux namespaces.
+Requires root, iproute2, nftables, and CAP_NET_ADMIN. No external networking.
+Run only on an authorized disposable Linux test host with trusted source.
+"""
+from __future__ import annotations
+import argparse
+import json
+import os
+from pathlib import Path
+import secrets
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+from nyx_sentinel.enforcement import build_plan
+from nyx_sentinel.lab_control import encode_plan
+from nyx_sentinel.ranges import parse_list
+from lab_trial import system_binary
+from native.linux.table_inventory import parse_table_inventory, find_trial, verify_absent, TableIdentity
+from native.linux.drop_counters import read_snapshot, counter_delta
+
+ROOT = Path(__file__).resolve().parents[2]
+# Public-form addresses used only in an air-gapped veth lab; never routed to
+# their real owners. No external interface, default route or bridge is created.
+A4, B4, C4 = '11.254.254.1', '11.254.254.2', '11.254.254.3'
+A6, B6, C6 = '2606:4700:ffff:abcd::1', '2606:4700:ffff:abcd::2', '2606:4700:ffff:abcd::3'
+SERVER = r'''
+import socket, sys
+addr, port = sys.argv[1], int(sys.argv[2])
+s = socket.socket(socket.AF_INET6 if ':' in addr else socket.AF_INET, socket.SOCK_STREAM)
+s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+s.bind((addr, port)); s.listen(8); print('READY', flush=True)
+while True:
+    c, _ = s.accept()
+    with c: c.sendall(b'NYX-LAB')
+'''
+CLIENT = r'''
+import socket, sys
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=1.0) as s:
+    s.settimeout(1.0)
+    assert s.recv(32) == b'NYX-LAB'
+'''
+
+
+# One datagram, no response, explicit source address. TCP probes alone cannot
+# distinguish which direction dropped a packet because the handshake is two-way.
+UDP_RECEIVER = r'''
+import socket, sys
+addr, sender, nonce = sys.argv[1:4]
+family = socket.AF_INET6 if ':' in addr else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as s:
+    s.bind((addr, 0)); s.settimeout(3.0)
+    print('READY ' + str(s.getsockname()[1]), flush=True)
+    try:
+        data, peer = s.recvfrom(128)
+    except TimeoutError:
+        print('TIMEOUT', flush=True); raise SystemExit(3)
+    if peer[0] != sender or data != nonce.encode('ascii'):
+        print('UNEXPECTED_DATAGRAM', flush=True); raise SystemExit(4)
+    print('RECEIVED ' + nonce, flush=True)
+'''
+UDP_SENDER = r'''
+import socket, sys
+src, dst, port, nonce = sys.argv[1:5]
+family = socket.AF_INET6 if ':' in src else socket.AF_INET
+with socket.socket(family, socket.SOCK_DGRAM) as s:
+    s.bind((src, 0)); s.settimeout(1.0)
+    data = nonce.encode('ascii')
+    if s.sendto(data, (dst, int(port))) != len(data):
+        raise RuntimeError('short datagram send')
+'''
+
+
+def ready_line(child, seconds=5):
+    # No buffered reads: preserve exactly the first complete marker and ensure
+    # a later communicate() consumes only the final receiver result.
+    deadline = time.monotonic() + seconds
+    data = bytearray()
+    while not data.endswith(b'\n') and len(data) < 128:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([child.stdout], [], [], remaining)[0]:
+            raise RuntimeError('UDP receiver readiness timeout')
+        chunk = os.read(child.stdout.fileno(), 1)
+        if not chunk:
+            raise RuntimeError('UDP receiver closed before readiness')
+        data.extend(chunk)
+    match = re.fullmatch(rb'READY ([1-9][0-9]{0,4})\n', data)
+    if not match or not 1 <= int(match[1]) <= 65535:
+        raise RuntimeError('invalid UDP receiver port')
+    return int(match[1])
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--isolated-lab', action='store_true', required=True)
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--baseline-only', action='store_true', help='prove isolated TCP/UDP connectivity only; never invoke nft')
+    modes.add_argument('--crash-lease', choices=('in', 'out'),
+                       help='kill one real trial worker and measure timed-entry restoration; retain table until private namespace teardown')
+    args = p.parse_args()
+    if os.geteuid() != 0:
+        raise RuntimeError('authorized root lab required')
+    ip = system_binary('ip')
+    nft = None if args.baseline_only else system_binary('nft')
+    if args.baseline_only:
+        # Connectivity-only admission: start in an empty network namespace.
+        # The launcher separately verifies new network/mount namespaces.
+        links = json.loads(subprocess.run([ip, '-j', 'link', 'show'], capture_output=True,
+                                          check=True, text=True, timeout=5).stdout)
+        if len(links) != 1 or links[0].get('ifname') != 'lo':
+            raise RuntimeError('baseline requires a new namespace with loopback only')
+        for family in ('-4', '-6'):
+            routes = json.loads(subprocess.run([ip, '-j', family, 'route', 'show', 'table', 'all'],
+                                               capture_output=True, check=True, text=True, timeout=5).stdout)
+            if any(r.get('dst') in ('default', '0.0.0.0/0', '::/0') for r in routes):
+                raise RuntimeError('baseline refuses default routes')
+    token = secrets.token_hex(5)
+    a, b = 'nyx-a-' + token, 'nyx-b-' + token
+    va, vb = 'na' + token, 'nb' + token
+    children, namespaces = [], []
+    env = dict(os.environ, PYTHONPATH=str(ROOT))
+    results = []
+    def run(*parts, timeout=10):
+        return subprocess.run([ip, *parts], check=True, capture_output=True, text=True, timeout=timeout, env=env)
+    def spawn(ns, *cmd):
+        child = subprocess.Popen([ip, 'netns', 'exec', ns, *cmd], text=True, env=env,
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        children.append(child)
+        return child
+    def read_kernel_inventory(ns):
+        # Independent direct kernel read, no nft subprocess or shared JSON parser.
+        result = run('netns', 'exec', ns, sys.executable, '-m',
+                     'native.linux.kernel_table_inventory', '--read-only-lab')
+        if result.stderr:
+            raise RuntimeError('kernel inventory stderr')
+        payload = json.loads(result.stdout)
+        if set(payload) != {'status', 'tables'} or payload['status'] != 'READ_ONLY_TABLE_INVENTORY':
+            raise RuntimeError('unexpected kernel inventory result')
+        return tuple(TableIdentity(**t) for t in payload['tables'])
+    def probe(ns, addr, port, expected, name):
+        result = subprocess.run([ip, 'netns', 'exec', ns, sys.executable, '-c', CLIENT, addr, str(port)],
+                                capture_output=True, text=True, timeout=5, env=env)
+        success = result.returncode == 0
+        if expected != success or (not expected and 'TimeoutError' not in result.stderr):
+            raise RuntimeError(f'{name}: expected {expected}, got {result.returncode}: {result.stderr}')
+        results.append({'test': name, 'result': 'PASS'})
+        print(name, 'PASS', flush=True)
+    def udp_probe(src_ns, src, dst_ns, dst, expected, name):
+        nonce = secrets.token_hex(16)
+        receiver = spawn(dst_ns, sys.executable, '-u', '-c', UDP_RECEIVER, dst, src, nonce)
+        try:
+            port = ready_line(receiver)
+            sent = subprocess.run([ip, 'netns', 'exec', src_ns, sys.executable, '-c', UDP_SENDER,
+                                   src, dst, str(port), nonce], capture_output=True, text=True, timeout=5, env=env)
+            if sent.returncode or sent.stdout or sent.stderr:
+                raise RuntimeError(f'{name}: sender not confirmed: {sent.stderr}')
+            output, error = receiver.communicate(timeout=6)
+            wanted = (0, f'RECEIVED {nonce}\n') if expected else (3, 'TIMEOUT\n')
+            if error or (receiver.returncode, output) != wanted:
+                raise RuntimeError(f'{name}: unexpected UDP result: {receiver.returncode}, {output!r}, {error!r}')
+            results.append({'test': name, 'result': 'PASS', 'delivery': 'received' if expected else 'not received'})
+            print(name, 'PASS', flush=True)
+        finally:
+            if receiver.poll() is None:
+                receiver.kill(); receiver.communicate(timeout=5)
+
+    def udp_matrix(label, blocked_direction=None):
+        for family, local, listed, control in ((4, A4, B4, C4), (6, A6, B6, C6)):
+            for direction, src_ns, src, dst_ns, dst in (
+                ('out', a, local, b, listed), ('in', b, listed, a, local),
+            ):
+                udp_probe(src_ns, src, dst_ns, dst, direction != blocked_direction,
+                          f'{label}-udp-listed-{direction}-v{family}')
+            # Unlisted peer aliases in the same private namespace test that
+            # a drop rule did not indiscriminately disable the entire link.
+            udp_probe(a, local, b, control, True, f'{label}-udp-control-out-v{family}')
+            udp_probe(b, control, a, local, True, f'{label}-udp-control-in-v{family}')
+
+    try:
+        for ns in (a, b):
+            run('netns', 'add', ns)
+            namespaces.append(ns)
+        # Create both ends entirely inside A; move only the second into B.
+        run('-n', a, 'link', 'add', va, 'type', 'veth', 'peer', 'name', vb)
+        run('-n', a, 'link', 'set', vb, 'netns', b)
+        for ns, dev, v4, v6 in ((a, va, A4, A6), (b, vb, B4, B6)):
+            run('-n', ns, 'link', 'set', 'lo', 'up')
+            run('-n', ns, 'addr', 'add', v4 + '/29', 'dev', dev)
+            run('-n', ns, '-6', 'addr', 'add', v6 + '/64', 'dev', dev, 'nodad')
+            run('-n', ns, 'link', 'set', dev, 'up')
+            for family in ('-4', '-6'):
+                routes = json.loads(run('-n', ns, '-j', family, 'route', 'show', 'table', 'all').stdout)
+                if any(route.get('dst') in ('default', '0.0.0.0/0', '::/0') for route in routes):
+                    raise RuntimeError('unexpected default route in test namespace')
+        # Add unlisted control addresses on the same isolated peer interface.
+        run('-n', b, 'addr', 'add', C4 + '/29', 'dev', vb)
+        run('-n', b, '-6', 'addr', 'add', C6 + '/64', 'dev', vb, 'nodad')
+        # Hold one listener per family on each end. Baseline probes also prove
+        # readiness; no read on a pipe can hang this harness indefinitely.
+        for ns, addr in ((a, A4), (a, A6), (b, B4), (b, B6)):
+            spawn(ns, sys.executable, '-u', '-c', SERVER, addr, '38453')
+        time.sleep(1)
+        for ns, addr, tag in ((a, B4, 'out-v4'), (a, B6, 'out-v6'), (b, A4, 'in-v4'), (b, A6, 'in-v6')):
+            probe(ns, addr, 38453, True, 'baseline-' + tag)
+        udp_matrix('baseline')
+        with tempfile.TemporaryDirectory(prefix='nyx-traffic-') as d:
+            for direction in (() if args.baseline_only else
+                              (args.crash_lease,) if args.crash_lease else ('in', 'out')):
+                if read_kernel_inventory(a):
+                    raise RuntimeError('fresh trial namespace must have empty kernel table inventory')
+                plan = build_plan(parse_list(f'{B4}\n{B6}'.encode()), essential=[A4, A6],
+                                  directions=[direction], lease_seconds=60)
+                path = Path(d) / f'{direction}.json'
+                path.write_bytes(encode_plan(plan))
+                launch_time = time.monotonic()
+                trial = spawn(a, sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'), str(path),
+                              '--approve-digest', plan.digest, '--isolated-lab')
+                # Require the runner's exact new identity, then independently
+                # confirm it with nft before traffic. A pre-existing prefix
+                # match is not readiness. Read a bounded single ready line.
+                deadline = time.monotonic() + 12
+                ready = bytearray()
+                while b'\n' not in ready and len(ready) < 4096:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not select.select([trial.stdout], [], [], remaining)[0]:
+                        raise RuntimeError('trial readiness deadline exceeded')
+                    chunk = os.read(trial.stdout.fileno(), 4096 - len(ready))
+                    if not chunk:
+                        raise RuntimeError('trial closed stdout before readiness')
+                    ready.extend(chunk)
+                match = re.fullmatch(rb'TRIAL_TABLE_COMMITTED (nyx_sentinel_[a-f0-9]{16}); handle ([1-9][0-9]{0,19}); packet proof still required\n', ready)
+                if not match or trial.poll() is not None:
+                    raise RuntimeError('trial readiness identity missing or malformed')
+                ready_time = time.monotonic()
+                name, handle = match[1].decode('ascii'), int(match[2])
+                tables = parse_table_inventory(run('netns', 'exec', a, nft, '-j', '-a', 'list', 'tables').stdout)
+                identity = find_trial(tables, name)
+                if identity is None or identity.handle != handle:
+                    raise RuntimeError('independent trial identity check failed')
+                if read_kernel_inventory(a) != (identity,):
+                    raise RuntimeError('direct kernel table identity disagrees with nft inventory')
+                def read_nft(args):
+                    return subprocess.run([ip, 'netns', 'exec', a, nft, *args],
+                                          capture_output=True, text=True, timeout=5, env=env)
+                # Corroborate the directional UDP results before any TCP
+                # trials can increment the same aggregate counters. The lab
+                # is disconnected and carries only controlled synthetic flows.
+                before = read_snapshot(read_nft, identity, direction, (4, 6))
+                udp_matrix(direction, blocked_direction=direction)
+                after = read_snapshot(read_nft, identity, direction, (4, 6))
+                for family, packets, octets in counter_delta(before, after):
+                    if packets <= 0 or octets <= 0:
+                        raise RuntimeError(f'{direction} IPv{family}: no corroborating UDP drop counter increase')
+                    results.append({'test': f'{direction}-ipv{family}-udp-drop-counter', 'result': 'PASS',
+                                    'packets_delta': packets, 'bytes_delta': octets})
+                for ns, addr, tag in ((a, B4, 'out-v4'), (a, B6, 'out-v6'), (b, A4, 'in-v4'), (b, A6, 'in-v6')):
+                    # A TCP handshake is bidirectional: a direction-wide drop
+                    # can stop either initiating direction. Do not falsely
+                    # claim packet direction isolation from TCP alone.
+                    probe(ns, addr, 38453, False, direction + '-tcp-' + tag)
+                if args.crash_lease:
+                    # No cleanup signal, no deletion/retry, and no new trial in
+                    # this namespace. The supervisor retains the namespace and
+                    # live peer/listener processes throughout the experiment.
+                    if trial.poll() is not None or time.monotonic() >= launch_time + plan.lease_seconds - 15:
+                        raise RuntimeError('insufficient confirmed pre-expiry time for crash experiment')
+                    trial.kill()
+                    out, err = trial.communicate(timeout=5)
+                    if trial.returncode != -signal.SIGKILL or out or err:
+                        raise RuntimeError('worker SIGKILL/reap not confirmed')
+                    if read_kernel_inventory(a) != (identity,):
+                        raise RuntimeError('expected retained trial table after hard kill not confirmed')
+                    killed = read_snapshot(read_nft, identity, direction, (4, 6))
+                    udp_matrix('crashed-before-expiry', blocked_direction=direction)
+                    still_blocked = read_snapshot(read_nft, identity, direction, (4, 6))
+                    if time.monotonic() >= launch_time + plan.lease_seconds:
+                        raise RuntimeError('crash packet evidence outside conservative pre-expiry window')
+                    for family, packets, octets in counter_delta(killed, still_blocked):
+                        if packets <= 0 or octets <= 0:
+                            raise RuntimeError(f'IPv{family}: no corroborating post-kill drops')
+                        results.append({'test': f'crashed-ipv{family}-drop-counter', 'result': 'PASS',
+                                        'packets_delta': packets, 'bytes_delta': octets})
+                    # Commit preceded ready receipt. Waiting until ready+lease
+                    # plus bounded grace is conservative; not a precise expiry
+                    # latency measurement. Never remove rules to induce success.
+                    wait_until = ready_time + plan.lease_seconds + 5
+                    time.sleep(max(0, wait_until - time.monotonic()))
+                    if read_kernel_inventory(a) != (identity,):
+                        raise RuntimeError('retained table identity changed before lease restoration')
+                    expired_before = read_snapshot(read_nft, identity, direction, (4, 6))
+                    for ns, addr, tag in ((a, B4, 'out-v4'), (a, B6, 'out-v6'), (b, A4, 'in-v4'), (b, A6, 'in-v6')):
+                        probe(ns, addr, 38453, True, 'crashed-after-expiry-' + tag)
+                    udp_matrix('crashed-after-expiry')
+                    expired_after = read_snapshot(read_nft, identity, direction, (4, 6))
+                    if any(packets or octets for _, packets, octets in counter_delta(expired_before, expired_after)):
+                        raise RuntimeError('drop counters changed during restored packet matrix')
+                    if read_kernel_inventory(a) != (identity,):
+                        raise RuntimeError('retained table identity changed after lease restoration')
+                    results.append({'test': 'crash-lease-restored-with-table-retained', 'result': 'PASS',
+                                    'table': identity.name, 'handle': identity.handle,
+                                    'worker_exit': trial.returncode, 'lease_seconds': plan.lease_seconds,
+                                    'table_removed': False})
+                    print('CRASH_LEASE_RESTORED_TABLE_RETAINED; private namespace teardown only', flush=True)
+                    continue
+                trial.send_signal(signal.SIGTERM)
+                out, err = trial.communicate(timeout=15)
+                if trial.returncode or err or out != 'TRIAL_TABLE_REMOVED; verify actual connectivity separately\n':
+                    raise RuntimeError('cleanup not confirmed: ' + out + err)
+                inventory = read_nft(['-j', '-a', 'list', 'tables'])
+                if inventory.returncode or inventory.stderr or not verify_absent(parse_table_inventory(inventory.stdout), identity):
+                    raise RuntimeError('independent post-cleanup table absence not confirmed')
+                if read_kernel_inventory(a):
+                    raise RuntimeError('direct kernel inventory not empty after cleanup')
+                for ns, addr, tag in ((a, B4, 'out-v4'), (a, B6, 'out-v6'), (b, A4, 'in-v4'), (b, A6, 'in-v6')):
+                    probe(ns, addr, 38453, True, direction + '-rollback-' + tag)
+                udp_matrix(direction + '-rollback')
+    finally:
+        for child in reversed(children):
+            if child.poll() is None:
+                child.terminate()
+                try: child.communicate(timeout=5)
+                except subprocess.TimeoutExpired:
+                    child.kill(); child.communicate(timeout=5)
+        cleanup_failures = []
+        for ns in reversed(namespaces):
+            try: run('netns', 'delete', ns)
+            except subprocess.SubprocessError: cleanup_failures.append(ns)
+        if cleanup_failures:
+            raise RuntimeError('namespace cleanup unconfirmed: ' + ', '.join(cleanup_failures))
+    print(json.dumps({'status': 'BASELINE_ONLY_PASS' if args.baseline_only else
+                                 'ENGINEERING_CRASH_LEASE_PASS' if args.crash_lease else 'ENGINEERING_TRAFFIC_PASS',
+                      'checks': results,
+                      'scope': ('isolated Linux TCP/UDP connectivity only; no nft or firewall enforcement'
+                                if args.baseline_only else
+                                'isolated hard-kill lease restoration with table retained until namespace teardown; no production cleanup/QA approval'
+                                if args.crash_lease else 'isolated Linux TCP/one-way UDP and independent drop counters; no production/QA approval')}, indent=2))
+    return 0
+
+if __name__ == '__main__':
+    try: raise SystemExit(main())
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+        print(f'LAB_STOP: {exc}', file=sys.stderr)
+        raise SystemExit(2)

@@ -1,0 +1,57 @@
+# Windows engineering preview: native build and acceptance
+
+Monitor only. Not a public release, firewall, installed service or independent
+QA candidate. This recipe does not download tooling, sign or elevate. Build on
+an authorized x64 Windows 10/11 host in a clean user-owned build directory with
+trusted Python 3.11+ x64, Tk, psutil, PyInstaller 6.x and Inno Setup 6.3+ (6.x) already
+installed. Use an isolated, pinned, reviewed dependency environment; preserve
+exact wheel hashes, transitive dependencies and all required redistribution
+notices. The build script records installed versions and file hashes, not a
+complete SBOM or an independent verification of tool provenance.
+
+```powershell
+# From the source root, using the trusted build interpreter:
+python -I packaging/windows/build_preview.py C:\Engineering\NyxPreview015 `
+  --iscc 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe' `
+  --notices C:\Engineering\ReviewedThirdPartyNotices
+```
+
+The output directory must not exist. The notices directory must contain the
+reviewed notices for the actual Python/Tcl/Tk/psutil/PyInstaller bundle. Inspect
+`source-manifest.json`, the generated bundle, the PyInstaller analysis/archive
+inventory, and `build-manifest.json`. Verify all installed file hashes against
+the manifest. The script emits an unsigned installer only after the native
+build succeeds; no successful build is claimed by source staging alone.
+
+On Linux, `python packaging/windows/build_preview.py /tmp/new-stage --stage-only`
+creates source inputs only; it cannot produce a Windows binary.
+
+## Native acceptance (NOT RUN in M0.14)
+
+On a disposable authorized Windows test machine (not an ambient production
+host), test with an ordinary account, including an account without admin
+membership. Record OS build, architecture, Python/tool versions, exact installer
+SHA-256, Authenticode status, and screenshots/logs with synthetic data only.
+
+1. Verify PE architecture and embedded `asInvoker` manifest of the app; inspect
+   bundled application-module list using PyInstaller archive viewer. No CLI,
+   WFP helper, service, named-pipe trial, policy activation or lifecycle simulator
+   should be bundled. Confirm the installer uses per-user paths and does not
+   request elevation, register a service, modify firewall or autostart entries.
+2. Install, launch from Start menu, and verify asset display, live observations,
+   offline list import, staged country indicators, history off by default,
+   explicit history enable/disable, clean exit, and all six views in both themes.
+   Check title bar, minimize/maximize, Snap and supported DWM colors. Record
+   access-denied/partial socket data honestly. Service inspection must remain
+   disabled. Verify no unexpected network traffic; country refresh only on click.
+3. Launch with arbitrary arguments (should refuse) and explicitly test elevated
+   invocation only on the isolated host (should refuse before GUI initialization).
+   Do not elevate during normal install or use.
+4. Uninstall via Settings/Apps or the registered uninstaller while the app is
+   closed. Verify Start menu and installed payload removal and no service or
+   firewall changes. User-created cache/history intentionally remains; remove
+   only after explicit approval and backup if desired. For preview replacements,
+   uninstall before installing a new build; in-place upgrade is not qualified.
+5. Repeat on both supported Windows versions. Record all failures; do not turn
+   source or mock tests into native acceptance evidence. No release or QA_READY
+   until the complete product and native enforcement are independently qualified.
