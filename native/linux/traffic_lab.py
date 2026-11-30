@@ -41,7 +41,8 @@ while True:
 '''
 CLIENT = r'''
 import socket, sys
-with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=1.0) as s:
+with socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=1.0,
+                              source_address=(sys.argv[3], 0)) as s:
     s.settimeout(1.0)
     assert s.recv(32) == b'NYX-LAB'
 '''
@@ -149,7 +150,10 @@ def main():
             raise RuntimeError('unexpected kernel inventory result')
         return tuple(TableIdentity(**t) for t in payload['tables'])
     def probe(ns, addr, port, expected, name):
-        result = subprocess.run([ip, 'netns', 'exec', ns, sys.executable, '-c', CLIENT, addr, str(port)],
+        # The peer also owns an unlisted control alias. Never let the kernel
+        # choose that alias for a listed TCP trial, particularly on IPv6.
+        src = (A6 if ':' in addr else A4) if ns == a else (B6 if ':' in addr else B4)
+        result = subprocess.run([ip, 'netns', 'exec', ns, sys.executable, '-c', CLIENT, addr, str(port), src],
                                 capture_output=True, text=True, timeout=5, env=env)
         success = result.returncode == 0
         if expected != success or (not expected and 'TimeoutError' not in result.stderr):
