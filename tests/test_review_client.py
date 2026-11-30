@@ -1,4 +1,5 @@
 import json
+import os
 import socket
 import unittest
 from unittest.mock import patch
@@ -12,7 +13,7 @@ from contextlib import redirect_stderr
 
 D = 'a' * 64
 C = 'b' * 64
-EP = ReviewEndpoint('/run/sentinel-review', 0, 1000, D)
+EP = ReviewEndpoint('/run/sentinel-review', 0, 1000, D) if os.name == 'posix' else None
 
 
 def response(state='READY_FOR_REVIEW', **changes):
@@ -66,6 +67,7 @@ class ValidationTests(unittest.TestCase):
             launch.assert_not_called()
 
 
+@unittest.skipUnless(os.name == 'posix', 'Linux review transport only')
 class ExchangeTests(unittest.TestCase):
     def exercise(self, responses, *, review=False, fail=False):
         a, b = socket.socketpair()
