@@ -18,6 +18,7 @@ import tempfile
 from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 from .countries_data import COUNTRIES
+from .enforcement import BlockPlan, build_plan
 from .policy import PROTECTED_V4, PROTECTED_V6
 from .ranges import ListError, RangeIndex, RangeRecord
 
@@ -312,6 +313,46 @@ class CountryStore:
             "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         })
         return distinct
+
+
+    def compile_staged(self, *, essential, directions, lease_seconds, exceptions=()) -> CountryPlan:
+        """Compile the exact selected local feeds into the shared bounded policy.
+
+        No download, elevation, file write or activation. Essential endpoint
+        inventory and direction/lease selection must be provided explicitly.
+        The privileged service must independently validate the policy and
+        bind approval to its digest; cache checksums are not authentication.
+        """
+        codes = self.staged()
+        if not codes:
+            raise CountryError("no staged country selection")
+        provenance = []
+
+        def records():
+            for code in codes:
+                feed = self.get(code)
+                if not isinstance(feed.digest, str) or not re.fullmatch(r"[a-f0-9]{64}", feed.digest):
+                    raise CountryError("invalid cached source digest")
+                provenance.append((code, feed.digest))
+                for prefix in (*feed.ipv4, *feed.ipv6):
+                    net = ip_network(prefix, strict=True)
+                    yield RangeRecord(int(net.network_address),
+                                      int(net.broadcast_address), net.version)
+
+        plan = build_plan(records(), essential=essential, exceptions=exceptions,
+                          directions=directions, lease_seconds=lease_seconds)
+        return CountryPlan(plan, tuple(provenance))
+
+
+@dataclass(frozen=True)
+class CountryPlan:
+    """Immutable plan and source inventory for review; never activation proof.
+
+    The source digests are cached provenance, not authenticated provider claims.
+    The shared BlockPlan digest binds the exact effective policy.
+    """
+    plan: BlockPlan
+    sources: tuple[tuple[str, str], ...]
 
 
 def _canonical_digest(record: dict) -> str:

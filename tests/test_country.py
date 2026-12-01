@@ -7,6 +7,10 @@ from unittest.mock import patch
 from nyx_sentinel.country import (CountryError, CountryStore, check_code,
                                   parse_country, source_url)
 from nyx_sentinel.window_chrome import colorref
+from nyx_sentinel.enforcement import validate_plan
+from nyx_sentinel.lab_control import decode_plan, encode_plan
+from nyx_sentinel.ranges import ListError
+from ipaddress import ip_address, ip_network
 
 
 def example(*, code="US", v4=None, v6=None):
@@ -114,6 +118,62 @@ class CountryTests(unittest.TestCase):
         self.assertEqual(colorref("#112233"), 0x332211)
         with self.assertRaises(ValueError):
             colorref("not-a-color")
+
+
+    def test_compile_staged_country_policy_roundtrip_and_exceptions(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            us = store.put("US", example())
+            ca = store.put("CA", example(code="CA", v4=["9.9.9.0/24"]))
+            store.set_staged(["US", "CA"])
+            path = Path(directory) / "staged.json"
+            before = path.read_bytes()
+            compiled = store.compile_staged(
+                essential=("8.8.8.8/32",), exceptions=("9.9.9.9/32",),
+                directions=("out",), lease_seconds=30)
+            plan = compiled.plan
+            self.assertEqual(compiled.sources, (("CA", ca.digest), ("US", us.digest)))
+            self.assertEqual(plan.directions, ("out",))
+            self.assertEqual(plan.lease_seconds, 30)
+            self.assertEqual(validate_plan(plan), plan)
+            self.assertEqual(decode_plan(encode_plan(plan)).digest, plan.digest)
+            for address in ("8.8.8.8", "9.9.9.9"):
+                self.assertFalse(any(ip_address(address) in ip_network(p) for p in plan.ipv4))
+            for address in ("8.8.8.7", "9.9.9.10"):
+                self.assertTrue(any(ip_address(address) in ip_network(p) for p in plan.ipv4))
+            self.assertEqual(plan.ipv6, ("2606:4700:4700::/48",))
+            self.assertEqual(path.read_bytes(), before)
+
+    def test_compile_staged_rejects_empty_missing_and_invalid_parameters(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            params = dict(essential=("1.1.1.1/32",), directions=("in",), lease_seconds=30)
+            with self.assertRaises(CountryError):
+                store.compile_staged(**params)
+            store.put("US", example())
+            store.set_staged(["US"])
+            with self.assertRaises(ListError):
+                store.compile_staged(**{**params, "essential": ()})
+            with self.assertRaises(ListError):
+                store.compile_staged(**{**params, "lease_seconds": 301})
+            with self.assertRaises(ListError):
+                store.compile_staged(**{**params, "directions": ("forward",)})
+            (Path(directory) / "us.json").unlink()
+            with self.assertRaises(CountryError):
+                store.compile_staged(**params)
+
+    def test_compile_staged_refresh_does_not_change_previous_policy(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            store.put("US", example())
+            store.set_staged(["US"])
+            params = dict(essential=("1.1.1.1/32",), directions=("in", "out"), lease_seconds=30)
+            old = store.compile_staged(**params)
+            store.put("US", example(v4=["9.9.9.0/24"]))
+            new = store.compile_staged(**params)
+            self.assertNotEqual(old.plan.digest, new.plan.digest)
+            self.assertNotEqual(old.sources, new.sources)
+            self.assertEqual(old.plan.ipv4, ("8.8.8.0/24",))
 
 
 if __name__ == "__main__":
