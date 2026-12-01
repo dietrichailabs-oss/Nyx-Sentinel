@@ -17,7 +17,7 @@ import tomllib
 
 SOURCE = Path(__file__).resolve().parents[2]
 APP = 'NyxSentinelPreview'
-MODULES = ('__init__', 'countries_data', 'country', 'feeds', 'gui', 'history',
+MODULES = ('__init__', 'countries_data', 'country', 'enforcement', 'feeds', 'gui', 'history',
            'monitor', 'observations', 'policy', 'ranges', 'window_chrome')
 ASSETS = ('sentinel_banner.png', 'sentinel_icon.ico', 'sentinel_icon.png')
 RECIPE = ('desktop_entry.py', 'desktop.spec', 'installer.iss', 'INSTALL.md')

@@ -1,8 +1,10 @@
 """Source-level tests; no Windows, PyInstaller, Inno or firewall execution."""
+import ast
 import importlib.util
 import json
 from pathlib import Path
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -115,8 +117,41 @@ class WindowsStagingTests(unittest.TestCase):
         compile(text, 'desktop.spec', 'exec')
         for flag in ('console=False', 'uac_admin=False', 'uac_uiaccess=False', 'upx=False'):
             self.assertIn(flag, text)
-        for name in ('winpipe', 'windows_review', 'review_service', 'review_client', 'enforcement'):
-            self.assertIn('nyx_sentinel.' + name, text)
+        tree = ast.parse(text)
+        excluded = next(ast.literal_eval(n.value) for n in tree.body
+                        if isinstance(n, ast.Assign) and any(
+                            isinstance(t, ast.Name) and t.id == 'excluded' for t in n.targets))
+        for name in ('winpipe', 'windows_review', 'review_service', 'review_client', 'lab_control'):
+            self.assertIn('nyx_sentinel.' + name, excluded)
+        self.assertNotIn('nyx_sentinel.enforcement', excluded)
+        self.assertIn('enforcement', build.MODULES)
+
+    def test_isolated_staged_country_import_and_planner(self):
+        stage = build.stage(ROOT, self.root / 'stage')
+        # Import only the staged source, not a checkout or ambient installation.
+        # This is an offline pure-Python import/compile check, not a GUI launch.
+        script = '''
+import json, sys, tempfile
+from pathlib import Path
+stage = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(stage))
+from nyx_sentinel import country, enforcement
+for mod in (country, enforcement):
+    assert Path(mod.__file__).resolve().is_relative_to(stage)
+with tempfile.TemporaryDirectory() as work:
+    store = country.CountryStore(work)
+    store.put("US", json.dumps({"countryCode":"US", "prefixes":{
+        "ipv4":["8.8.8.0/24"], "ipv6":[]}}).encode())
+    store.set_staged(["US"])
+    plan = store.compile_staged(essential=("8.8.8.8/32",),
+        directions=("out",), lease_seconds=30).plan
+    assert enforcement.validate_plan(plan) == plan
+    assert "8.8.8.8/32" not in plan.ipv4
+assert "nyx_sentinel.review_service" not in sys.modules
+'''
+        result = subprocess.run([sys.executable, '-I', '-B', '-c', script, str(stage)],
+                                cwd=self.root, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
 
 
 class DesktopAdmissionTests(unittest.TestCase):

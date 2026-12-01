@@ -2,7 +2,7 @@
 from pathlib import Path
 root = Path(SPECPATH)
 assets = root / 'nyx_sentinel' / 'assets'
-excluded = ['nyx_sentinel.__main__', 'nyx_sentinel.enforcement',
+excluded = ['nyx_sentinel.__main__',
             'nyx_sentinel.lab_control', 'nyx_sentinel.review_broker',
             'nyx_sentinel.review_client', 'nyx_sentinel.review_service',
             'nyx_sentinel.service_admission', 'nyx_sentinel.winpipe',
@@ -19,6 +19,9 @@ for name, source, kind in a.pure:
     if name == 'nyx_sentinel' or name.startswith('nyx_sentinel.'):
         if name not in allowed_names or not Path(source).resolve().is_relative_to(root.resolve()):
             raise RuntimeError('Unexpected application module: ' + name)
+required = {'nyx_sentinel.country', 'nyx_sentinel.enforcement', 'nyx_sentinel.gui'}
+if not required.issubset({name for name, source, kind in a.pure}):
+    raise RuntimeError('Required monitor-only desktop import missing from bundle analysis')
 pyz = PYZ(a.pure)
 exe = EXE(pyz, a.scripts, [], exclude_binaries=True, name='NyxSentinelPreview',
           console=False, debug=False, strip=False, upx=False,
