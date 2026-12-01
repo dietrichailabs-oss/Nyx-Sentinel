@@ -154,6 +154,32 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
 '''
 
 
+
+# Exercise the reusable application-side client in the real cancel trial.
+# Other trials retain the independent raw protocol client, including refusals.
+APP_AUTH_CLIENT = r'''
+import os, sys
+directory, digest, count, lease = sys.argv[1:]
+assert os.geteuid() == 65534 and os.getegid() == 65534
+with open('/proc/self/status') as f:
+    caps = dict(line.split(':', 1) for line in f if line.startswith(('CapEff:', 'CapPrm:')))
+assert all(int(caps[k], 16) == 0 for k in ('CapEff', 'CapPrm'))
+sys.path.insert(0, directory + '/client-source')
+from nyx_sentinel.review_client import ReviewEndpoint
+from nyx_sentinel.native_lab_client import NativeLabSession
+with NativeLabSession(ReviewEndpoint(directory, 0, 65534, digest),
+                      prefix_count=int(count), lease_seconds=int(lease)) as session:
+    assert session.state == 'READY_FOR_REVIEW'
+    session.activate()
+    assert session.state == 'ACTIVE_REPORTED'
+    print('CLIENT_ACTIVE_REPORTED', flush=True)
+    assert sys.stdin.readline() == 'cancel\n'
+    session.cancel()
+    assert session.state == 'CANCELLED'
+    print('CLIENT_CANCELLED', flush=True)
+'''
+
+
 def ready_line(child, seconds=5):
     # No buffered reads: preserve exactly the first complete marker and ensure
     # a later communicate() consumes only the final receiver result.
@@ -212,9 +238,21 @@ def main():
         children.append(child)
         return child
     def auth_client(directory, plan, mode, uid=65534):
+        command = [sys.executable, '-I', '-B', '-u', '-c',
+                   APP_AUTH_CLIENT if mode == 'cancel' else AUTH_CLIENT, str(directory),
+                   plan.digest, str(plan.prefix_count), str(plan.lease_seconds)]
+        if mode == 'cancel':
+            # Root-owned read-only source beneath the protected lab directory;
+            # never depend on the runner home directory being accessible.
+            target = directory / 'client-source' / 'nyx_sentinel'
+            shutil.copytree(ROOT / 'nyx_sentinel', target,
+                            ignore=shutil.ignore_patterns('__pycache__', '*.pyc'))
+            for item in (target.parent, target, *target.rglob('*')):
+                item.chmod(0o755 if item.is_dir() else 0o644)
+        else:
+            command.append(mode)
         child = subprocess.Popen(
-            [sys.executable, '-I', '-B', '-u', '-c', AUTH_CLIENT, str(directory),
-             plan.digest, str(plan.prefix_count), str(plan.lease_seconds), mode],
+            command,
             cwd='/', env={'PATH': '/usr/bin:/usr/sbin', 'LC_ALL': 'C'},
             user=uid, group=65534, extra_groups=(), stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -382,6 +420,8 @@ def main():
                         raise RuntimeError('unprivileged authenticated activation not confirmed')
                     results.append({'test': f'{label}-auth-active', 'result': 'PASS'})
                     print(f'{label}-auth-active PASS', flush=True)
+                    if client_mode == 'cancel':
+                        results.append({'test': 'application-client-authenticated-activation', 'result': 'PASS'})
                 before = read_snapshot(read_nft, identity, direction, (4, 6))
                 udp_matrix(label, blocked_direction=direction)
                 after = read_snapshot(read_nft, identity, direction, (4, 6))
@@ -523,6 +563,8 @@ def main():
                         raise RuntimeError('authenticated socket cleanup unconfirmed')
                     results.append({'test': f'{label}-auth-{client_mode}-cleanup', 'result': 'PASS'})
                     print(f'{label}-auth-{client_mode}-cleanup PASS', flush=True)
+                    if client_mode == 'cancel':
+                        results.append({'test': 'application-client-cancel-and-independent-cleanup', 'result': 'PASS'})
     finally:
         for child in reversed(children):
             if child.poll() is None:
