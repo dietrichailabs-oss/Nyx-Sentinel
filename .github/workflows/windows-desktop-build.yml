@@ -1,0 +1,72 @@
+name: Sentinel Windows desktop build-only evidence
+on:
+  push:
+    branches: [engineering/m0.17-native-ci]
+    paths:
+      - '.github/workflows/windows-desktop-build.yml'
+      - 'packaging/windows/**'
+      - 'nyx_sentinel/**'
+      - 'pyproject.toml'
+permissions:
+  contents: read
+jobs:
+  desktop-bundle:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push' && github.ref == 'refs/heads/engineering/m0.17-native-ci'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Prepare explicit build-only dependency environment
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
+          New-Item -ItemType Directory -Path $root | Out-Null
+          python -m venv "$root\venv"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $py = "$root\venv\Scripts\python.exe"
+          & $py -m pip --isolated download --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest "$root\wheels" pyinstaller==6.11.1 pyinstaller-hooks-contrib==2024.10 psutil==6.1.1 altgraph==0.17.4 packaging==24.2 pefile==2023.2.7 pywin32-ctypes==0.2.3 setuptools==75.6.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Path "$root\evidence" | Out-Null
+          Get-ChildItem "$root\wheels" -File | Get-FileHash -Algorithm SHA256 | Select-Object Hash,@{n='File';e={Split-Path $_.Path -Leaf}} | ConvertTo-Json | Set-Content "$root\evidence\wheel-sha256.json"
+          & $py -m pip --isolated install --no-index --no-deps --find-links "$root\wheels" pyinstaller==6.11.1 pyinstaller-hooks-contrib==2024.10 psutil==6.1.1 altgraph==0.17.4 packaging==24.2 pefile==2023.2.7 pywin32-ctypes==0.2.3 setuptools==75.6.0
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py -m pip check
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & $py -m pip freeze | Set-Content "$root\evidence\dependencies.txt"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Build exact monitor-only source stage; never execute bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
+          $py = "$root\venv\Scripts\python.exe"
+          $stage = "$root\stage"
+          & $py -I packaging/windows/build_preview.py $stage --stage-only
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Push-Location $stage
+          try {
+            & $py -I -m PyInstaller --clean --noconfirm --distpath "$stage\bundle" --workpath "$stage\work" "$stage\desktop.spec"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          # PE and bundle inventory only; no application, installer or helper invocation.
+          & $py -I -c "import runpy,sys,json; from pathlib import Path; m=runpy.run_path(sys.argv[1]); root=Path(sys.argv[2]); m['verify_x64_pe'](root/'NyxSentinelPreview.exe'); print(json.dumps({'mode':'MONITOR_ONLY','pe':'x64 PE32+','files':m['inventory'](root),'runtime':'NOT RUN','installer':'NOT BUILT','redistribution':'NOT APPROVED'},indent=2))" packaging/windows/build_preview.py "$stage\bundle\NyxSentinelPreview" | Set-Content "$root\evidence\bundle-inventory.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item "$stage\source-manifest.json" "$root\evidence\source-manifest.json"
+          Get-Content "$root\evidence\bundle-inventory.json" -TotalCount 5
+      - name: Retain hashes and build evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-build-evidence
+          path: ${{ runner.temp }}/sentinel-desktop/evidence/
+          if-no-files-found: warn
+          retention-days: 7
