@@ -146,6 +146,9 @@ with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 print('CLIENT_CANCELLED', flush=True)
             elif mode == 'disconnect':
                 print('CLIENT_DISCONNECTED', flush=True)
+            elif mode == 'signal':
+                assert s.recv(1) == b''
+                print('CLIENT_SERVICE_STOPPED', flush=True)
             else:
                 raise RuntimeError('invalid test mode')
 '''
@@ -300,8 +303,12 @@ def main():
             probe(ns, addr, 38453, True, 'baseline-' + tag)
         udp_matrix('baseline')
         with tempfile.TemporaryDirectory(prefix='nyx-traffic-') as d:
-            for direction in (() if args.baseline_only else
-                              (args.crash_lease,) if args.crash_lease else ('in', 'out')):
+            trials = (() if args.baseline_only else
+                      ((args.crash_lease, None),) if args.crash_lease else
+                      (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal')) if args.authenticated else
+                      (('in', None), ('out', None)))
+            for direction, client_mode in trials:
+                label = direction + '-signal' if client_mode == 'signal' else direction
                 if read_kernel_inventory(a):
                     raise RuntimeError('fresh trial namespace must have empty kernel table inventory')
                 plan = build_plan(parse_list(f'{B4}\n{B6}'.encode()), essential=[A4, A6],
@@ -333,9 +340,8 @@ def main():
                         out, err = denied.communicate(timeout=5)
                         if denied.returncode or err or out != marker or read_kernel_inventory(a):
                             raise RuntimeError(f'{direction}-{mode}: native refusal unconfirmed: {out} {err}')
-                        results.append({'test': f'{direction}-auth-{mode}', 'result': 'PASS'})
-                        print(f'{direction}-auth-{mode} PASS', flush=True)
-                    client_mode = 'cancel' if direction == 'in' else 'disconnect'
+                        results.append({'test': f'{label}-auth-{mode}', 'result': 'PASS'})
+                        print(f'{label}-auth-{mode} PASS', flush=True)
                     client = auth_client(directory, plan, client_mode)
                 else:
                     trial = spawn(a, sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'), str(path),
@@ -373,21 +379,21 @@ def main():
                 if client is not None:
                     if bounded_line(client.stdout) != b'CLIENT_ACTIVE_REPORTED\n':
                         raise RuntimeError('unprivileged authenticated activation not confirmed')
-                    results.append({'test': f'{direction}-auth-active', 'result': 'PASS'})
-                    print(f'{direction}-auth-active PASS', flush=True)
+                    results.append({'test': f'{label}-auth-active', 'result': 'PASS'})
+                    print(f'{label}-auth-active PASS', flush=True)
                 before = read_snapshot(read_nft, identity, direction, (4, 6))
-                udp_matrix(direction, blocked_direction=direction)
+                udp_matrix(label, blocked_direction=direction)
                 after = read_snapshot(read_nft, identity, direction, (4, 6))
                 for family, packets, octets in counter_delta(before, after):
                     if packets <= 0 or octets <= 0:
                         raise RuntimeError(f'{direction} IPv{family}: no corroborating UDP drop counter increase')
-                    results.append({'test': f'{direction}-ipv{family}-udp-drop-counter', 'result': 'PASS',
+                    results.append({'test': f'{label}-ipv{family}-udp-drop-counter', 'result': 'PASS',
                                     'packets_delta': packets, 'bytes_delta': octets})
                 for ns, addr, tag in ((a, B4, 'out-v4'), (a, B6, 'out-v6'), (b, A4, 'in-v4'), (b, A6, 'in-v6')):
                     # A TCP handshake is bidirectional: a direction-wide drop
                     # can stop either initiating direction. Do not falsely
                     # claim packet direction isolation from TCP alone.
-                    probe(ns, addr, 38453, False, direction + '-tcp-' + tag)
+                    probe(ns, addr, 38453, False, label + '-tcp-' + tag)
                 if args.crash_lease:
                     # No cleanup signal, no deletion/retry, and no new trial in
                     # this namespace. The supervisor retains the namespace and
@@ -433,11 +439,26 @@ def main():
                     print('CRASH_LEASE_RESTORED_TABLE_RETAINED; private namespace teardown only', flush=True)
                     continue
                 if client is not None:
-                    out, err = client.communicate(input=client_mode + '\n', timeout=18)
-                    marker = 'CLIENT_CANCELLED\n' if client_mode == 'cancel' else 'CLIENT_DISCONNECTED\n'
-                    if client.returncode or err or out != marker:
-                        raise RuntimeError('authenticated client completion unconfirmed: ' + out + err)
-                    out, err = trial.communicate(timeout=18)
+                    if client_mode == 'signal':
+                        # Keep the authenticated client connected and idle. The
+                        # service must clean up on SIGTERM, not on peer close.
+                        if client.poll() is not None:
+                            raise RuntimeError('client exited before service shutdown')
+                        trial.send_signal(signal.SIGTERM)
+                        out, err = trial.communicate(timeout=8)
+                        if client.poll() is not None:
+                            raise RuntimeError('client did not remain present during shutdown')
+                        if trial.returncode or err or out != 'AUTH_NATIVE_CLEANUP_CONFIRMED; independent traffic proof required\n':
+                            raise RuntimeError('signal-triggered cleanup not confirmed: ' + out + err)
+                        client_out, client_err = client.communicate(input='signal\n', timeout=5)
+                        if client.returncode or client_err or client_out != 'CLIENT_SERVICE_STOPPED\n':
+                            raise RuntimeError('client did not observe service shutdown')
+                    else:
+                        out, err = client.communicate(input=client_mode + '\n', timeout=18)
+                        marker = 'CLIENT_CANCELLED\n' if client_mode == 'cancel' else 'CLIENT_DISCONNECTED\n'
+                        if client.returncode or err or out != marker:
+                            raise RuntimeError('authenticated client completion unconfirmed: ' + out + err)
+                        out, err = trial.communicate(timeout=18)
                     expected_cleanup = 'AUTH_NATIVE_CLEANUP_CONFIRMED; independent traffic proof required\n'
                 else:
                     trial.send_signal(signal.SIGTERM)
@@ -451,13 +472,13 @@ def main():
                 if read_kernel_inventory(a):
                     raise RuntimeError('direct kernel inventory not empty after cleanup')
                 for ns, addr, tag in ((a, B4, 'out-v4'), (a, B6, 'out-v6'), (b, A4, 'in-v4'), (b, A6, 'in-v6')):
-                    probe(ns, addr, 38453, True, direction + '-rollback-' + tag)
-                udp_matrix(direction + '-rollback')
+                    probe(ns, addr, 38453, True, label + '-rollback-' + tag)
+                udp_matrix(label + '-rollback')
                 if client is not None:
                     if (directory / 'review.sock').exists():
                         raise RuntimeError('authenticated socket cleanup unconfirmed')
-                    results.append({'test': f'{direction}-auth-{client_mode}-cleanup', 'result': 'PASS'})
-                    print(f'{direction}-auth-{client_mode}-cleanup PASS', flush=True)
+                    results.append({'test': f'{label}-auth-{client_mode}-cleanup', 'result': 'PASS'})
+                    print(f'{label}-auth-{client_mode}-cleanup PASS', flush=True)
     finally:
         for child in reversed(children):
             if child.poll() is None:

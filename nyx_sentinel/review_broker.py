@@ -164,19 +164,32 @@ def _socket_identity(path, service_uid, client_gid):
 
 
 class _BoundedSocket:
-    def __init__(self, conn, timeout):
+    def __init__(self, conn, timeout, stop=None):
         self.conn = conn
         self.deadline = time.monotonic() + timeout
+        self.stop = stop
 
-    def _remaining(self):
+    def check_stop(self):
+        if self.stop is not None and self.stop():
+            raise AdmissionError('service shutdown requested')
+
+    def _remaining(self, *, interruptible=False):
+        self.check_stop()
         left = self.deadline - time.monotonic()
         if left <= 0:
             raise TimeoutError('connection deadline exceeded')
-        self.conn.settimeout(left)
+        self.conn.settimeout(min(left, 0.2) if interruptible and self.stop is not None else left)
 
     def recv(self, n):
-        self._remaining()
-        return self.conn.recv(n)
+        # Poll only the individual recv, not the framed request: partial
+        # reads are preserved by read_frame and never retried as a new frame.
+        while True:
+            self._remaining(interruptible=True)
+            try:
+                return self.conn.recv(n)
+            except socket.timeout:
+                if self.stop is None:
+                    raise
 
     def sendall(self, raw):
         self._remaining()
@@ -249,7 +262,7 @@ class LinuxReviewListener:
             self._listener = None
         self._cleanup()
 
-    def serve_one(self, *, accept_timeout=2.0, session_timeout=2.0):
+    def serve_one(self, *, accept_timeout=2.0, session_timeout=2.0, stop=None):
         if self._listener is None:
             raise AdmissionError('listener not open')
         if not 0 < accept_timeout <= 30 or not 0 < session_timeout <= 30:
@@ -260,9 +273,11 @@ class LinuxReviewListener:
         with conn:
             try:
                 token = self.generation.open(linux_peer_uid(conn))
-                bounded = _BoundedSocket(conn, session_timeout)
+                bounded = _BoundedSocket(conn, session_timeout, stop=stop)
                 for _ in range(MAX_REQUESTS_PER_SESSION):
-                    response = self.generation.handle(token, read_frame(bounded))
+                    request = read_frame(bounded)
+                    bounded.check_stop()
+                    response = self.generation.handle(token, request)
                     write_frame(bounded, response)
                     if response['state'] in ('CANCELLED', 'EXPIRED'):
                         break

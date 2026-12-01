@@ -179,7 +179,7 @@ def main():
                     break
                 try:
                     listener.serve_one(accept_timeout=min(0.25, left),
-                                       session_timeout=min(30, left))
+                                       session_timeout=min(30, left), stop=lambda: stop)
                 except socket.timeout:
                     pass
         if generation.state != 'CANCELLED':
