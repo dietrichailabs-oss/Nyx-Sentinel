@@ -85,14 +85,7 @@ jobs:
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally { Pop-Location }
           $installers = @(Get-ChildItem -LiteralPath "$stage\installer" -File -Filter '*.exe')
-          if ($installers.Count -ne 1 -or $installers[0].Length -le 0 -or $installers[0].Name -notmatch '^NyxSentinelPreview-\d+\.\d+\.\d+-Windows-x64-Setup\.exe        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: windows-desktop-build-evidence
-          path: ${{ runner.temp }}/sentinel-desktop/evidence/
-          if-no-files-found: warn
-          retention-days: 7
-) { throw 'Expected exactly one preview installer' }
+          if ($installers.Count -ne 1 -or $installers[0].Length -le 0 -or $installers[0].Name -notmatch '^NyxSentinelPreview-\d+\.\d+\.\d+-Windows-x64-Setup\.exe$') { throw 'Expected exactly one preview installer' }
           $installer = $installers[0]
           [ordered]@{
             mode = 'MONITOR_ONLY_BUILD_PROOF'
