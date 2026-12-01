@@ -1,4 +1,7 @@
-; Engineering preview only. Build with Inno Setup 6.x on native Windows.
+; Engineering preview only. Build with Inno Setup 6.3+ (6.x) on native Windows.
+#if Ver < EncodeVer(6,3,0,0) || Ver >= EncodeVer(7,0,0,0)
+  #error Inno Setup 6.3 or later in the 6.x series is required.
+#endif
 #include "version.iss"
 [Setup]
 AppId=DietrichAILabs.NyxSentinel.EngineeringPreview

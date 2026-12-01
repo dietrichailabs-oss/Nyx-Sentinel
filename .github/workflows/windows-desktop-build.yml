@@ -72,7 +72,8 @@ jobs:
           $compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
           if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'Preinstalled Inno Setup 6 compiler required; no downloads' }
           $compilerInfo = (Get-Item -LiteralPath $compiler).VersionInfo
-          if ($compilerInfo.FileMajorPart -ne 6 -or $compilerInfo.FileMinorPart -lt 3) { throw 'Expected Inno Setup 6.3+ compiler' }
+          # ISCC wrapper file version is not the compiler engine version.
+          # The recipe checks ISPP Ver before emitting installer contents.
           $compilerHash = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash
           $app = "$stage\bundle\NyxSentinelPreview"
           Copy-Item -LiteralPath "$stage\LICENSE" -Destination "$app\LICENSE"
@@ -81,8 +82,49 @@ jobs:
           # third-party notices, signing, and independent native acceptance.
           Push-Location $stage
           try {
-            & $compiler /Qp "$stage\installer.iss"
-            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+            $compileOutput = @(& $compiler "$stage\installer.iss" 2>&1)
+            $compileExit = $LASTEXITCODE
+            if ($compileExit -ne 0) {
+              $compileOutput | ForEach-Object { "$_" } | Where-Object { $_ -match '^Error\b|^Compiler engine version:' } | Write-Output
+              throw "Inno compiler failed (exit $compileExit)"
+            }
+            $engineLines = @($compileOutput | ForEach-Object { "$_" } | Where-Object { $_ -match '^Compiler engine version:' })
+            if ($engineLines.Count -ne 1 -or $engineLines[0] -notmatch '^Compiler engine version: Inno Setup (6\.\d+\.\d+(?:\.\d+)?)\s*
+          } finally { Pop-Location }
+          $installers = @(Get-ChildItem -LiteralPath "$stage\installer" -File -Filter '*.exe')
+          if ($installers.Count -ne 1 -or $installers[0].Length -le 0 -or $installers[0].Name -notmatch '^NyxSentinelPreview-\d+\.\d+\.\d+-Windows-x64-Setup\.exe$') { throw 'Expected exactly one preview installer' }
+          $installer = $installers[0]
+          [ordered]@{
+            mode = 'MONITOR_ONLY_BUILD_PROOF'
+            source_commit = $env:GITHUB_SHA
+            compiler_version = $engineVersion.ToString()
+            compiler_wrapper_file_version = $compilerInfo.FileVersion
+            compiler_wrapper_product_version = $compilerInfo.ProductVersion
+            compiler_sha256 = $compilerHash
+            installer_file = $installer.Name
+            installer_bytes = $installer.Length
+            installer_sha256 = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash
+            installer_recipe_sha256 = (Get-FileHash -LiteralPath "$stage\installer.iss" -Algorithm SHA256).Hash
+            execution = 'NOT RUN'
+            third_party_notices = 'NOT REVIEWED'
+            redistribution = 'BLOCKED'
+            release = 'BLOCKED'
+          } | ConvertTo-Json | Set-Content "$root\evidence\installer-compile.json"
+          # No installer or bundle binary is retained in the CI artifact.
+          Remove-Item -LiteralPath $installer.FullName -Force
+          if (Test-Path -LiteralPath $installer.FullName) { throw 'Installer disposal unconfirmed' }
+      - name: Retain hashes and build evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-build-evidence
+          path: ${{ runner.temp }}/sentinel-desktop/evidence/
+          if-no-files-found: warn
+          retention-days: 7
+) { throw 'Expected an unambiguous Inno Setup 6 engine version' }
+            $engineVersion = [version]$Matches[1]
+            if ($engineVersion.Major -ne 6 -or $engineVersion.Minor -lt 3) { throw 'Expected Inno Setup 6.3+ engine' }
+            Write-Output "Verified compiler engine: $engineVersion"
           } finally { Pop-Location }
           $installers = @(Get-ChildItem -LiteralPath "$stage\installer" -File -Filter '*.exe')
           if ($installers.Count -ne 1 -or $installers[0].Length -le 0 -or $installers[0].Name -notmatch '^NyxSentinelPreview-\d+\.\d+\.\d+-Windows-x64-Setup\.exe$') { throw 'Expected exactly one preview installer' }
