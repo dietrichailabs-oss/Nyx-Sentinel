@@ -62,6 +62,55 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "$stage\source-manifest.json" "$root\evidence\source-manifest.json"
           Get-Content "$root\evidence\bundle-inventory.json" -TotalCount 5
+      - name: Compile non-distributable preview installer; never execute it
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
+          $stage = "$root\stage"
+          $compiler = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path -LiteralPath $compiler -PathType Leaf)) { throw 'Preinstalled Inno Setup 6 compiler required; no downloads' }
+          $compilerInfo = (Get-Item -LiteralPath $compiler).VersionInfo
+          if ($compilerInfo.FileMajorPart -ne 6 -or $compilerInfo.FileMinorPart -lt 3) { throw 'Expected Inno Setup 6.3+ compiler' }
+          $compilerHash = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash
+          $app = "$stage\bundle\NyxSentinelPreview"
+          Copy-Item -LiteralPath "$stage\LICENSE" -Destination "$app\LICENSE"
+          Copy-Item -LiteralPath "$stage\INSTALL.md" -Destination "$app\README.txt"
+          # Compile proof only. The distribution build still requires reviewed
+          # third-party notices, signing, and independent native acceptance.
+          Push-Location $stage
+          try {
+            & $compiler /Qp "$stage\installer.iss"
+            if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          } finally { Pop-Location }
+          $installers = @(Get-ChildItem -LiteralPath "$stage\installer" -File -Filter '*.exe')
+          if ($installers.Count -ne 1 -or $installers[0].Length -le 0 -or $installers[0].Name -notmatch '^NyxSentinelPreview-\d+\.\d+\.\d+-Windows-x64-Setup\.exe        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-desktop-build-evidence
+          path: ${{ runner.temp }}/sentinel-desktop/evidence/
+          if-no-files-found: warn
+          retention-days: 7
+) { throw 'Expected exactly one preview installer' }
+          $installer = $installers[0]
+          [ordered]@{
+            mode = 'MONITOR_ONLY_BUILD_PROOF'
+            source_commit = $env:GITHUB_SHA
+            compiler_version = $compilerInfo.FileVersion
+            compiler_sha256 = $compilerHash
+            installer_file = $installer.Name
+            installer_bytes = $installer.Length
+            installer_sha256 = (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash
+            installer_recipe_sha256 = (Get-FileHash -LiteralPath "$stage\installer.iss" -Algorithm SHA256).Hash
+            execution = 'NOT RUN'
+            third_party_notices = 'NOT REVIEWED'
+            redistribution = 'BLOCKED'
+            release = 'BLOCKED'
+          } | ConvertTo-Json | Set-Content "$root\evidence\installer-compile.json"
+          # No installer or bundle binary is retained in the CI artifact.
+          Remove-Item -LiteralPath $installer.FullName -Force
+          if (Test-Path -LiteralPath $installer.FullName) { throw 'Installer disposal unconfirmed' }
       - name: Retain hashes and build evidence only
         if: always()
         uses: actions/upload-artifact@v4
