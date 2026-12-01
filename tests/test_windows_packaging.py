@@ -155,6 +155,35 @@ assert "nyx_sentinel.review_service" not in sys.modules
 
 
 class DesktopAdmissionTests(unittest.TestCase):
+    def test_smoke_checks_real_overview_widgets_not_legacy_shell(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        root = Mock()
+        main = Mock()
+        graph = Mock()
+        root.winfo_children.return_value = [main]
+        main.winfo_children.return_value = [graph]
+        main.winfo_exists.return_value = 1
+        graph.winfo_exists.return_value = 1
+        dashboard = SimpleNamespace(shell=None, main=main, graph=graph)
+        entry.verify_dashboard_widgets(root, dashboard)
+        for widget, method, absent in ((root, 'winfo_children', []),
+                                       (main, 'winfo_exists', 0),
+                                       (main, 'winfo_children', []),
+                                       (graph, 'winfo_exists', 0)):
+            with self.subTest(method=method):
+                check = getattr(widget, method)
+                previous = check.return_value
+                check.return_value = absent
+                try:
+                    with self.assertRaisesRegex(RuntimeError, 'widget construction failed'):
+                        entry.verify_dashboard_widgets(root, dashboard)
+                finally:
+                    check.return_value = previous
+        dashboard.graph = None
+        with self.assertRaisesRegex(RuntimeError, 'widget construction failed'):
+            entry.verify_dashboard_widgets(root, dashboard)
+
     def test_smoke_refuses_non_hosted_before_elevation(self):
         with patch.dict(entry.os.environ, {'RUNNER_ENVIRONMENT': 'self-hosted'}), patch.object(entry, 'elevated') as check:
             self.assertEqual(entry.offline_smoke(), 2)

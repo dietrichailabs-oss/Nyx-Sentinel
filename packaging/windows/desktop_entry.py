@@ -39,6 +39,15 @@ def error(text):
         print(text, file=sys.stderr)
 
 
+def verify_dashboard_widgets(root, dashboard):
+    """Check actual live overview widgets, not the unused legacy shell field."""
+    main = dashboard.main
+    graph = dashboard.graph
+    if (not root.winfo_children() or main is None or not main.winfo_exists()
+            or not main.winfo_children() or graph is None or not graph.winfo_exists()):
+        raise RuntimeError('desktop widget construction failed')
+
+
 def offline_smoke():
     """Hosted frozen import/widget smoke; no live observation, IPC, or network."""
     import json
@@ -73,8 +82,7 @@ def offline_smoke():
                 raise RuntimeError('unexpected service or history activation')
             dashboard.active = False
             root.update_idletasks()  # never dispatch scheduled monitor polls
-            if dashboard.shell is None or not root.winfo_children():
-                raise RuntimeError('desktop widget construction failed')
+            verify_dashboard_widgets(root, dashboard)
             phase = 'dashboard_exit'
             dashboard.exit()
         except BaseException:
