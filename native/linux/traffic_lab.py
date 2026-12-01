@@ -352,7 +352,7 @@ def main():
                 if read_kernel_inventory(a):
                     raise RuntimeError('fresh trial namespace must have empty kernel table inventory')
                 plan = build_plan(parse_list(f'{B4}\n{B6}'.encode()), essential=[A4, A6],
-                                  directions=[direction], lease_seconds=20 if client_mode == 'expiry' else 60)
+                                  directions=[direction], lease_seconds=40 if client_mode == 'expiry' else 60)
                 if args.authenticated and client_mode in ('cancel', 'disconnect'):
                     # Exercise actual staged-country compilation through the
                     # authenticated worker, not a second simulated policy.
@@ -545,12 +545,22 @@ def main():
                         # Neither signal the supervisor nor let the connected
                         # client request cancellation. Require the real worker
                         # to expire, settle and close the authenticated channel
-                        # before the independent 30-second session deadline.
+                        # at the approved lease, not the old 30-second
+                        # admission budget.
                         if client.poll() is not None or trial.poll() is not None:
                             raise RuntimeError('client/service not live before natural expiry')
                         if time.monotonic() >= launch_time + plan.lease_seconds:
                             raise RuntimeError('packet evidence did not precede natural expiry')
-                        out, err = trial.communicate(timeout=max(0.1, ready_time + 25 - time.monotonic()))
+                        # Require enforcement to remain present past the old
+                        # connection limit, without any renewal or peer traffic.
+                        until = ready_time + 31
+                        time.sleep(max(0, until - time.monotonic()))
+                        if client.poll() is not None or trial.poll() is not None or read_kernel_inventory(a) != (identity,):
+                            raise RuntimeError('approved lease terminated at admission deadline')
+                        marker = label + '-active-past-admission-deadline'
+                        results.append({'test': marker, 'result': 'PASS'})
+                        print(marker, 'PASS', flush=True)
+                        out, err = trial.communicate(timeout=max(0.1, ready_time + 45 - time.monotonic()))
                         if time.monotonic() < launch_time + plan.lease_seconds:
                             raise RuntimeError('native service closed before approved lease elapsed')
                         if client.poll() is not None or trial.returncode or err or out != 'AUTH_NATIVE_CLEANUP_CONFIRMED; independent traffic proof required\n':
@@ -558,8 +568,8 @@ def main():
                         client_out, client_err = client.communicate(input='signal\n', timeout=5)
                         if client.returncode or client_err or client_out != 'CLIENT_SERVICE_STOPPED\n':
                             raise RuntimeError('client did not observe natural expiry closure')
-                        results.append({'test': label + '-idle-client-closed-before-session-deadline', 'result': 'PASS'})
-                        print(label + '-idle-client-closed-before-session-deadline PASS', flush=True)
+                        results.append({'test': label + '-idle-client-closed-at-approved-lease', 'result': 'PASS'})
+                        print(label + '-idle-client-closed-at-approved-lease PASS', flush=True)
                     elif client_mode == 'signal':
                         # Keep the authenticated client connected and idle. The
                         # service must clean up on SIGTERM, not on peer close.

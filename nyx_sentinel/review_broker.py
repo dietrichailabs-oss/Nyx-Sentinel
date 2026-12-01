@@ -17,7 +17,7 @@ import stat
 import threading
 import time
 
-from .enforcement import validate_plan
+from .enforcement import validate_plan, MAX_LEASE
 from .lab_control import _unique_pairs
 from .service_admission import (AdmissionError, MAX_MESSAGE, MAX_REQUESTS_PER_SESSION,
                                 linux_peer_uid, read_frame, write_frame)
@@ -262,11 +262,18 @@ class LinuxReviewListener:
             self._listener = None
         self._cleanup()
 
-    def serve_one(self, *, accept_timeout=2.0, session_timeout=2.0, stop=None):
+    def serve_one(self, *, accept_timeout=2.0, session_timeout=2.0, stop=None,
+                  active_timeout=None):
         if self._listener is None:
             raise AdmissionError('listener not open')
         if not 0 < accept_timeout <= 30 or not 0 < session_timeout <= 30:
             raise AdmissionError('invalid listener timeout')
+        # Review-only callers keep the original admission/session ceiling.
+        # Only the trusted native launcher may supply a bounded post-activation
+        # budget, derived from its administrator-pinned plan, never the peer.
+        if active_timeout is not None and (type(active_timeout) is not int or
+                                           not 0 < active_timeout <= MAX_LEASE):
+            raise AdmissionError('invalid native active timeout')
         self._listener.settimeout(accept_timeout)
         conn, _ = self._listener.accept()
         token = None
@@ -279,6 +286,12 @@ class LinuxReviewListener:
                     bounded.check_stop()
                     response = self.generation.handle(token, request)
                     write_frame(bounded, response)
+                    if active_timeout is not None and response['state'] == 'ACTIVE_REPORTED':
+                        # One transition only, after the response met the
+                        # original admission deadline. The worker's separate
+                        # lease and stop callback remain authoritative.
+                        bounded.deadline = time.monotonic() + active_timeout
+                        active_timeout = None
                     if response['state'] in ('CANCELLED', 'EXPIRED'):
                         break
             except (OSError, AdmissionError):

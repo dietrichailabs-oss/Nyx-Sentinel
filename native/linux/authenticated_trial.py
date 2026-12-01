@@ -186,6 +186,7 @@ def main():
                 try:
                     listener.serve_one(accept_timeout=min(0.25, left),
                                        session_timeout=min(30, left),
+                                       active_timeout=plan.lease_seconds,
                                        stop=lambda: stop or generation.worker_finished())
                 except socket.timeout:
                     pass
