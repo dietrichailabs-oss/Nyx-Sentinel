@@ -1,0 +1,40 @@
+name: Sentinel real country-list scale (read-only)
+on:
+  push:
+    branches: [engineering/m0.17-native-ci]
+    paths:
+      - '.github/workflows/country-scale.yml'
+      - 'tools/smoke_country_provider_scale.py'
+      - 'nyx_sentinel/country.py'
+      - 'nyx_sentinel/countries_data.py'
+      - 'nyx_sentinel/enforcement.py'
+      - 'nyx_sentinel/policy.py'
+      - 'nyx_sentinel/ranges.py'
+      - 'nyx_sentinel/lab_control.py'
+permissions:
+  contents: read
+jobs:
+  provider-plan-scale:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Fetch and assess public country feeds without firewall access
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m tools.smoke_country_provider_scale --countries CN RU US --report "$RUNNER_TEMP/sentinel-country-scale/report.json"
+      - name: Retain assessment report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: country-scale-readonly-evidence
+          path: ${{ runner.temp }}/sentinel-country-scale/report.json
+          if-no-files-found: warn
+          retention-days: 7
