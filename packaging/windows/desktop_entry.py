@@ -45,6 +45,9 @@ def offline_smoke():
     from pathlib import Path
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         return 2
+    phase = 'token_and_frozen'
+    scratch = None
+    report = None
     try:
         if elevated() or not getattr(sys, 'frozen', False):
             return 2
@@ -52,6 +55,7 @@ def offline_smoke():
         report = Path(os.environ['NYX_SENTINEL_SMOKE_REPORT']).resolve()
         if report.parent != scratch or report.name != 'desktop-smoke.json' or any(scratch.iterdir()):
             return 2
+        phase = 'imports'
         import tkinter as tk
         import psutil
         from nyx_sentinel import country, enforcement, gui, monitor, window_chrome
@@ -59,9 +63,11 @@ def offline_smoke():
         for mod in (country, enforcement, gui, monitor, window_chrome, psutil):
             if not Path(mod.__file__).resolve().is_relative_to(base):
                 raise RuntimeError('import escaped frozen bundle')
+        phase = 'tk_root'
         root = tk.Tk()
         try:
             root.withdraw()
+            phase = 'dashboard'
             dashboard = gui.Dashboard(root)
             if dashboard.review_endpoint is not None or dashboard.history_store is not None:
                 raise RuntimeError('unexpected service or history activation')
@@ -69,6 +75,7 @@ def offline_smoke():
             root.update_idletasks()  # never dispatch scheduled monitor polls
             if dashboard.shell is None or not root.winfo_children():
                 raise RuntimeError('desktop widget construction failed')
+            phase = 'dashboard_exit'
             dashboard.exit()
         except BaseException:
             try:
@@ -76,19 +83,28 @@ def offline_smoke():
             except tk.TclError:
                 pass
             raise
+        phase = 'country_planner'
         store = country.CountryStore(scratch / 'synthetic')
         store.put('US', b'{"countryCode":"US","prefixes":{"ipv4":["8.8.8.0/24"],"ipv6":[]}}')
         store.set_staged(['US'])
         plan = store.compile_staged(essential=('8.8.8.8/32',), directions=('out',), lease_seconds=30).plan
         if enforcement.validate_plan(plan) != plan:
             raise RuntimeError('planner validation failed')
+        phase = 'report'
         with report.open('x', encoding='utf-8') as stream:
             json.dump({'status':'PASS','token_elevated':False,'frozen':True,
                        'widgets':'constructed and destroyed','planner':'PASS',
                        'monitor_poll':'NOT RUN','firewall':'NOT RUN','release':'BLOCKED'}, stream)
         return 0
-    except Exception:
-        # No local data, paths, or exception messages in public evidence.
+    except Exception as exc:
+        # Only a fixed stage and exception class, never messages, paths or private data.
+        if report is not None and scratch is not None and report.parent == scratch and report.name == 'desktop-smoke.json':
+            try:
+                with report.open('x', encoding='utf-8') as stream:
+                    json.dump({'status':'FAIL', 'phase':phase,
+                               'exception_type':type(exc).__name__, 'firewall':'NOT RUN'}, stream)
+            except (OSError, ValueError):
+                pass
         return 2
 
 

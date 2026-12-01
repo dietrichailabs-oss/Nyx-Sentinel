@@ -74,7 +74,18 @@ try {
     $env:LOCALAPPDATA=$scratchPath
     $env:NYX_SENTINEL_SMOKE_REPORT=$report
     $code=[SentinelRestrictedSmoke]::Run($exePath,$scratchPath)
-    if ($code -ne 0 -or -not (Test-Path -LiteralPath $report -PathType Leaf)) { throw "Frozen restricted smoke failed (exit $code)" }
+    if (Test-Path -LiteralPath $report -PathType Leaf) {
+        $diagnostic=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
+        if ($diagnostic.status -eq 'FAIL') {
+            $safePhases=@('token_and_frozen','imports','tk_root','dashboard','dashboard_exit','country_planner','report')
+            $safeTypes=@('OSError','RuntimeError','ValueError','KeyError','AttributeError','TclError','FileNotFoundError','PermissionError','ImportError','ModuleNotFoundError','TypeError','AssertionError')
+            if ($diagnostic.phase -in $safePhases -and $diagnostic.exception_type -in $safeTypes) {
+                [ordered]@{ status='FAIL'; phase=$diagnostic.phase; exception_type=$diagnostic.exception_type; firewall='NOT RUN' } | ConvertTo-Json | Set-Content -LiteralPath $Evidence
+                throw "Frozen restricted smoke failed at $($diagnostic.phase): $($diagnostic.exception_type) (exit $code)"
+            }
+        }
+    }
+    if ($code -ne 0 -or -not (Test-Path -LiteralPath $report -PathType Leaf)) { throw "Frozen restricted smoke failed (exit $code); no safe child diagnostic" }
     $result=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
     if ($result.status -ne 'PASS' -or $result.token_elevated -ne $false -or $result.frozen -ne $true -or $result.firewall -ne 'NOT RUN') { throw 'Unexpected smoke report' }
     $result | Add-Member -NotePropertyName source_commit -NotePropertyValue $env:GITHUB_SHA
