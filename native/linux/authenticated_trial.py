@@ -75,7 +75,7 @@ class NativeGeneration:
         self.worker = subprocess.Popen(
             [sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'),
              str(self.directory / 'approved-plan.json'), '--approve-digest',
-             self.plan.digest, '--isolated-lab'],
+             self.plan.digest, '--isolated-lab', '--supervisor-pid', str(os.getpid())],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE,
             env={'PATH': '/usr/sbin:/usr/bin', 'PYTHONPATH': str(ROOT),
                  'PYTHONDONTWRITEBYTECODE': '1', 'LC_ALL': 'C'})

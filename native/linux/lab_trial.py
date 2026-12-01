@@ -53,10 +53,13 @@ def read_inventory(nft):
     return parse_table_inventory(result.stdout)
 
 
-def run_trial(plan, nft):
+def run_trial(plan, nft, *, supervisor_pid=None):
     table = 'nyx_sentinel_' + secrets.token_hex(8)
     batch = render_nft(plan, table)
     stop_requested = False
+
+    def orphaned():
+        return supervisor_pid is not None and os.getppid() != supervisor_pid
 
     def stop(signum, frame):
         # Do not interrupt a transaction or erase its result before we can
@@ -70,12 +73,12 @@ def run_trial(plan, nft):
         checked = nft_call(nft, ['--check', '-f', '-'], batch=batch)
         if checked.returncode:
             raise RuntimeError('nft preflight rejected: ' + checked.stderr.strip())
-        if stop_requested:
+        if stop_requested or orphaned():
             print('CANCELLED_BEFORE_COMMIT', flush=True)
             return 2
         # Guard against route changes between initial admission and commit.
         verify_isolation()
-        if stop_requested:
+        if stop_requested or orphaned():
             print('CANCELLED_BEFORE_COMMIT', flush=True)
             return 2
         try:
@@ -83,7 +86,7 @@ def run_trial(plan, nft):
                 raise ValueError('trial name already exists')
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f'PRECOMMIT_INVENTORY_STOP {table}') from exc
-        if stop_requested:
+        if stop_requested or orphaned():
             print('CANCELLED_BEFORE_COMMIT', flush=True)
             return 2
         # The local wait is bounded from before commit, not after its ACK.
@@ -103,8 +106,9 @@ def run_trial(plan, nft):
                 raise ValueError('new table missing')
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             raise RuntimeError(f'COMMIT_UNCONFIRMED {table}; identity not established; timed entries are backstop') from exc
-        print(f'TRIAL_TABLE_COMMITTED {table}; handle {identity.handle}; packet proof still required', flush=True)
-        while not stop_requested and time.monotonic() < deadline:
+        if not orphaned():
+            print(f'TRIAL_TABLE_COMMITTED {table}; handle {identity.handle}; packet proof still required', flush=True)
+        while not stop_requested and not orphaned() and time.monotonic() < deadline:
             time.sleep(min(0.2, max(0, deadline - time.monotonic())))
     finally:
         try:
@@ -123,7 +127,10 @@ def run_trial(plan, nft):
                         raise ValueError('trial name or handle remains present')
                 except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                     raise RuntimeError(f'CLEANUP_UNCONFIRMED {table}; inspect in lab; no automatic retry') from exc
-                print('TRIAL_TABLE_REMOVED; verify actual connectivity separately', flush=True)
+                # A dead supervisor has closed the report pipe. Independent
+                # inventory/traffic evidence, not a missing marker, is required.
+                if not orphaned():
+                    print('TRIAL_TABLE_REMOVED; verify actual connectivity separately', flush=True)
         finally:
             for sig, handler in previous_handlers.items():
                 signal.signal(sig, handler)
@@ -135,11 +142,16 @@ def run():
     parser.add_argument('plan', type=Path)
     parser.add_argument('--approve-digest', required=True)
     parser.add_argument('--isolated-lab', action='store_true', required=True)
+    parser.add_argument('--supervisor-pid', type=int,
+                        help='optional direct parent PID for authenticated one-shot worker')
     args = parser.parse_args()
     verify_isolation()
+    if args.supervisor_pid is not None and (args.supervisor_pid <= 1 or
+                                            os.getppid() != args.supervisor_pid):
+        raise RuntimeError('authenticated supervisor identity mismatch')
     plan = load_approved_plan(args.plan, args.approve_digest)
     nft = system_binary('nft')
-    return run_trial(plan, nft)
+    return run_trial(plan, nft, supervisor_pid=args.supervisor_pid)
 
 
 if __name__ == '__main__':

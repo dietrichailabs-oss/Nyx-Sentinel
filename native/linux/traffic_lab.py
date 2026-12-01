@@ -305,10 +305,11 @@ def main():
         with tempfile.TemporaryDirectory(prefix='nyx-traffic-') as d:
             trials = (() if args.baseline_only else
                       ((args.crash_lease, None),) if args.crash_lease else
-                      (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal')) if args.authenticated else
+                      (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal'),
+                       ('out', 'supervisor-kill')) if args.authenticated else
                       (('in', None), ('out', None)))
             for direction, client_mode in trials:
-                label = direction + '-signal' if client_mode == 'signal' else direction
+                label = direction + '-' + client_mode if client_mode in ('signal', 'supervisor-kill') else direction
                 if read_kernel_inventory(a):
                     raise RuntimeError('fresh trial namespace must have empty kernel table inventory')
                 plan = build_plan(parse_list(f'{B4}\n{B6}'.encode()), essential=[A4, A6],
@@ -342,7 +343,7 @@ def main():
                             raise RuntimeError(f'{direction}-{mode}: native refusal unconfirmed: {out} {err}')
                         results.append({'test': f'{label}-auth-{mode}', 'result': 'PASS'})
                         print(f'{label}-auth-{mode} PASS', flush=True)
-                    client = auth_client(directory, plan, client_mode)
+                    client = auth_client(directory, plan, 'signal' if client_mode == 'supervisor-kill' else client_mode)
                 else:
                     trial = spawn(a, sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'), str(path),
                                   '--approve-digest', plan.digest, '--isolated-lab')
@@ -439,7 +440,45 @@ def main():
                     print('CRASH_LEASE_RESTORED_TABLE_RETAINED; private namespace teardown only', flush=True)
                     continue
                 if client is not None:
-                    if client_mode == 'signal':
+                    if client_mode == 'supervisor-kill':
+                        # Kill only the authenticated service, not its worker.
+                        # No direct cleanup command or lease-expiry wait is allowed.
+                        if client.poll() is not None or trial.poll() is not None:
+                            raise RuntimeError('supervisor/client not live before hard kill')
+                        if time.monotonic() >= launch_time + plan.lease_seconds - 15:
+                            raise RuntimeError('insufficient pre-expiry time for supervisor crash')
+                        child_ids = (Path('/proc') / str(trial.pid) / 'task' / str(trial.pid) / 'children').read_text().split()
+                        if len(child_ids) != 1:
+                            raise RuntimeError('single live native worker not identified')
+                        worker_pid = int(child_ids[0])
+                        worker_stat = Path('/proc') / str(worker_pid) / 'stat'
+                        start = worker_stat.read_text().rsplit(')', 1)[1].split()[19]
+                        trial.kill()
+                        out, err = trial.communicate(timeout=5)
+                        if trial.returncode != -signal.SIGKILL or out or err:
+                            raise RuntimeError('supervisor SIGKILL/reap not confirmed')
+                        deadline = time.monotonic() + 8
+                        while True:
+                            try:
+                                fields = worker_stat.read_text().rsplit(')', 1)[1].split()
+                                settled = fields[19] != start or fields[0] == 'Z'
+                            except FileNotFoundError:
+                                settled = True
+                            if settled and not read_kernel_inventory(a):
+                                break
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError('orphan worker or table did not settle before deadline')
+                            time.sleep(0.1)
+                        if time.monotonic() >= launch_time + plan.lease_seconds:
+                            raise RuntimeError('supervisor crash cleanup did not precede lease expiry')
+                        if client.poll() is not None:
+                            raise RuntimeError('client did not remain present during supervisor crash')
+                        client_out, client_err = client.communicate(input='signal\n', timeout=5)
+                        if client.returncode or client_err or client_out != 'CLIENT_SERVICE_STOPPED\n':
+                            raise RuntimeError('client did not observe supervisor crash')
+                        results.append({'test': label + '-worker-settled-table-absent-before-lease', 'result': 'PASS'})
+                        print(label + '-worker-settled-table-absent-before-lease PASS', flush=True)
+                    elif client_mode == 'signal':
                         # Keep the authenticated client connected and idle. The
                         # service must clean up on SIGTERM, not on peer close.
                         if client.poll() is not None:
@@ -464,7 +503,7 @@ def main():
                     trial.send_signal(signal.SIGTERM)
                     out, err = trial.communicate(timeout=15)
                     expected_cleanup = 'TRIAL_TABLE_REMOVED; verify actual connectivity separately\n'
-                if trial.returncode or err or out != expected_cleanup:
+                if client_mode != 'supervisor-kill' and (trial.returncode or err or out != expected_cleanup):
                     raise RuntimeError('cleanup not confirmed: ' + out + err)
                 inventory = read_nft(['-j', '-a', 'list', 'tables'])
                 if inventory.returncode or inventory.stderr or not verify_absent(parse_table_inventory(inventory.stdout), identity):
@@ -475,7 +514,12 @@ def main():
                     probe(ns, addr, 38453, True, label + '-rollback-' + tag)
                 udp_matrix(label + '-rollback')
                 if client is not None:
-                    if (directory / 'review.sock').exists():
+                    if client_mode == 'supervisor-kill':
+                        # SIGKILL cannot unlink the service socket. Keep the stale
+                        # socket in the private directory until lab teardown.
+                        if not (directory / 'review.sock').is_socket():
+                            raise RuntimeError('expected retained socket after hard kill missing')
+                    elif (directory / 'review.sock').exists():
                         raise RuntimeError('authenticated socket cleanup unconfirmed')
                     results.append({'test': f'{label}-auth-{client_mode}-cleanup', 'result': 'PASS'})
                     print(f'{label}-auth-{client_mode}-cleanup PASS', flush=True)
