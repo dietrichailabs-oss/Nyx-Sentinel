@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+from hashlib import sha256
 from pathlib import Path
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
@@ -49,10 +50,15 @@ def main():
         entry = {"url": url}
         report["registries"][registry] = entry
         try:
-            snapshot = parse_snapshot(fetch(url), registry)
+            raw = fetch(url)
+            entry.update(sha256=sha256(raw).hexdigest(), bytes=len(raw))
+            snapshot = parse_snapshot(raw, registry)
             snapshots.append(snapshot)
-            entry.update(sha256=snapshot.digest, end_date=str(snapshot.end_date),
-                         address_records=len(snapshot.records))
+            entry.update(end_date=str(snapshot.end_date),
+                         address_records=len(snapshot.records),
+                         unknown_admitted_address_records=sum(
+                             not r.country and r.status in ("allocated", "assigned")
+                             for r in snapshot.records))
         except Exception as exc:
             entry.update(error_type=type(exc).__name__, error=str(exc)[:240])
     for code in ("CN", "RU", "US"):

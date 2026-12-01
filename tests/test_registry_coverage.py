@@ -39,3 +39,27 @@ class RegistryCoverageTests(unittest.TestCase):
                 parse_snapshot(bad, "apnic", today=date(2026, 12, 1))
         with self.assertRaises(ValueError):
             parse_snapshot(raw, "apnic", today=date(2026, 12, 8))
+
+    def test_apnic_unknown_country_is_retained_and_never_proves(self):
+        raw = (b"2|apnic|20261201|3|19800101|20261201|+1000\n"
+               b"apnic|*|ipv4|*|3|summary\n"
+               b"apnic||ipv4|8.0.0.0|16777216|20200101|allocated|opaque\n"
+               b"apnic|CN|ipv4|9.0.0.0|16777216|20200101|assigned|opaque\n"
+               b"apnic|A1|ipv4|10.0.0.0|16777216|20200101|allocated|opaque\n")
+        snapshot = parse_snapshot(raw, "apnic", today=date(2026, 12, 1))
+        self.assertEqual(len(snapshot.records), 3)
+        self.assertEqual([r.country for r in snapshot.records], ["", "CN", ""])
+        self.assertEqual(_prove(ip_network("8.0.0.0/7"), "CN", snapshot.records),
+                         "CONFLICT_OR_UNALLOCATED")
+        self.assertEqual(_prove(ip_network("9.0.0.0/8"), "CN", snapshot.records),
+                         "CORROBORATED_REGISTRATION")
+        self.assertEqual(_prove(ip_network("10.0.0.0/8"), "", snapshot.records),
+                         "CONFLICT_OR_UNALLOCATED")
+        # A conflicting unknown interval must not be hidden by a valid one.
+        self.assertNotEqual(_prove(ip_network("8.0.0.0/8"), "CN",
+                            snapshot.records + (Allocation(4, 134217728, 150994943,
+                                                           "CN", "allocated"),)),
+                            "CORROBORATED_REGISTRATION")
+        with self.assertRaises(ValueError):
+            parse_snapshot(raw.replace(b"apnic", b"arin"), "arin",
+                           today=date(2026, 12, 1))

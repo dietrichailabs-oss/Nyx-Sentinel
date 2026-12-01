@@ -77,8 +77,15 @@ def parse_snapshot(raw: bytes, registry: str, *, today: date | None = None) -> S
         addr = ip_address(start)
         if addr.version != family:
             raise ValueError("registry family mismatch")
+        # APNIC can publish address records without a canonical country code.
+        # Keep their exact intervals and counts as unknown, never as positive
+        # evidence. An unknown intersecting a candidate must refuse proof.
+        # Do not silently skip records or guess a country from the registry.
+        cc = cc.strip()
         if status in ADMITTED and not re.fullmatch(r"[A-Z]{2}", cc):
-            raise ValueError("invalid allocation country")
+            if registry != "apnic":
+                raise ValueError("invalid allocation country")
+            cc = ""
         n = int(value)
         lo = int(addr)
         if family == 4:
@@ -110,7 +117,7 @@ def _prove(net, country: str, rows: tuple[Allocation, ...]) -> str:
             return "AMBIGUOUS_OVERLAP"
         if start > cursor:
             return "UNCOVERED"
-        if row.country != country or row.status not in ADMITTED:
+        if not row.country or row.country != country or row.status not in ADMITTED:
             return "CONFLICT_OR_UNALLOCATED"
         cursor = end + 1
     return "CORROBORATED_REGISTRATION" if cursor == hi + 1 else "UNCOVERED"
