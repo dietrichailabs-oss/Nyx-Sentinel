@@ -1,5 +1,6 @@
 """Frozen Windows monitor-only desktop entry. No command/IPC activation path."""
 import sys
+import os
 
 
 def elevated():
@@ -38,7 +39,62 @@ def error(text):
         print(text, file=sys.stderr)
 
 
+def offline_smoke():
+    """Hosted frozen import/widget smoke; no live observation, IPC, or network."""
+    import json
+    from pathlib import Path
+    if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
+        return 2
+    try:
+        if elevated() or not getattr(sys, 'frozen', False):
+            return 2
+        scratch = Path(os.environ['LOCALAPPDATA']).resolve(strict=True)
+        report = Path(os.environ['NYX_SENTINEL_SMOKE_REPORT']).resolve()
+        if report.parent != scratch or report.name != 'desktop-smoke.json' or any(scratch.iterdir()):
+            return 2
+        import tkinter as tk
+        import psutil
+        from nyx_sentinel import country, enforcement, gui, monitor, window_chrome
+        base = Path(sys._MEIPASS).resolve(strict=True)
+        for mod in (country, enforcement, gui, monitor, window_chrome, psutil):
+            if not Path(mod.__file__).resolve().is_relative_to(base):
+                raise RuntimeError('import escaped frozen bundle')
+        root = tk.Tk()
+        try:
+            root.withdraw()
+            dashboard = gui.Dashboard(root)
+            if dashboard.review_endpoint is not None or dashboard.history_store is not None:
+                raise RuntimeError('unexpected service or history activation')
+            dashboard.active = False
+            root.update_idletasks()  # never dispatch scheduled monitor polls
+            if dashboard.shell is None or not root.winfo_children():
+                raise RuntimeError('desktop widget construction failed')
+            dashboard.exit()
+        except BaseException:
+            try:
+                root.destroy()
+            except tk.TclError:
+                pass
+            raise
+        store = country.CountryStore(scratch / 'synthetic')
+        store.put('US', b'{"countryCode":"US","prefixes":{"ipv4":["8.8.8.0/24"],"ipv6":[]}}')
+        store.set_staged(['US'])
+        plan = store.compile_staged(essential=('8.8.8.8/32',), directions=('out',), lease_seconds=30).plan
+        if enforcement.validate_plan(plan) != plan:
+            raise RuntimeError('planner validation failed')
+        with report.open('x', encoding='utf-8') as stream:
+            json.dump({'status':'PASS','token_elevated':False,'frozen':True,
+                       'widgets':'constructed and destroyed','planner':'PASS',
+                       'monitor_poll':'NOT RUN','firewall':'NOT RUN','release':'BLOCKED'}, stream)
+        return 0
+    except Exception:
+        # No local data, paths, or exception messages in public evidence.
+        return 2
+
+
 def main():
+    if sys.platform == 'win32' and sys.argv[1:] == ['--offline-smoke']:
+        return offline_smoke()
     if sys.platform != 'win32' or sys.argv[1:]:
         error('Windows desktop preview only; launch without arguments.')
         return 2

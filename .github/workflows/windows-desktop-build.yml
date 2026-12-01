@@ -1,4 +1,4 @@
-name: Sentinel Windows desktop build-only evidence
+name: Sentinel Windows desktop build and restricted-token smoke evidence
 on:
   push:
     branches: [engineering/m0.17-native-ci]
@@ -7,6 +7,7 @@ on:
       - 'packaging/windows/**'
       - 'nyx_sentinel/**'
       - 'pyproject.toml'
+      - 'tools/windows_desktop_smoke.ps1'
 permissions:
   contents: read
 jobs:
@@ -42,7 +43,7 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $py -m pip freeze | Set-Content "$root\evidence\dependencies.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Build exact monitor-only source stage; never execute bundle
+      - name: Build exact monitor-only source stage; inventory before restricted smoke
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -62,6 +63,20 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Copy-Item "$stage\source-manifest.json" "$root\evidence\source-manifest.json"
           Get-Content "$root\evidence\bundle-inventory.json" -TotalCount 5
+      - name: Run exact frozen desktop on a non-elevated token and isolated desktop
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
+          $app = "$root/stage/bundle/NyxSentinelPreview"
+          $exe = "$app/NyxSentinelPreview.exe"
+          $before = Get-Content "$root/evidence/bundle-inventory.json" -Raw | ConvertFrom-Json
+          & ./tools/windows_desktop_smoke.ps1 -Exe $exe -Scratch "$root/smoke-scratch" -Evidence "$root/evidence/desktop-smoke.json"
+          # Exact artifact identity, before and after the restricted launch.
+          $py = "$root/venv/Scripts/python.exe"
+          & $py -I -c "import runpy,sys,json; from pathlib import Path; m=runpy.run_path(sys.argv[1]); expected=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8-sig'))['files']; actual=m['inventory'](Path(sys.argv[2])); sys.exit(0 if expected==actual else 2)" packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Compile non-distributable preview installer; never execute it
         shell: pwsh
         run: |

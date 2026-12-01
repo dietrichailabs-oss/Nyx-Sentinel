@@ -155,6 +155,11 @@ assert "nyx_sentinel.review_service" not in sys.modules
 
 
 class DesktopAdmissionTests(unittest.TestCase):
+    def test_smoke_refuses_non_hosted_before_elevation(self):
+        with patch.dict(entry.os.environ, {'RUNNER_ENVIRONMENT': 'self-hosted'}), patch.object(entry, 'elevated') as check:
+            self.assertEqual(entry.offline_smoke(), 2)
+            check.assert_not_called()
+
     def test_wrong_platform(self):
         with patch.object(entry.sys, 'platform', 'linux'), patch.object(entry.sys, 'argv', ['app']), patch.object(entry, 'error'), patch.object(entry, 'elevated') as check:
             self.assertEqual(entry.main(), 2)

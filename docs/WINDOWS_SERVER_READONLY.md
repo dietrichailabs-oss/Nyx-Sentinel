@@ -15,3 +15,11 @@ https://learn.microsoft.com/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_filter
 Local construction and available field metadata do not establish native grouping semantics,
 commit, rollback, packet equivalence, or Windows 10/11 acceptance.
 Physical Little Bro remains required, with separate owner approval and isolated fixture.
+
+The Windows desktop job attempts the exact frozen monitor-only executable on a restricted
+non-elevated token and a newly created private desktop. The child independently checks
+its elevation, imports only frozen modules, constructs and destroys Tk widgets without
+dispatching scheduled monitoring, and compiles a synthetic policy in fresh scratch storage.
+It emits only a fixed PASS report plus executable/source hashes; no socket data or binaries.
+A token, desktop, bundle import, widget or cleanup failure fails the job rather than
+falling back to an elevated process. The installer remains compile-only.
