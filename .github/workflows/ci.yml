@@ -105,3 +105,41 @@ jobs:
           path: ${{ runner.temp }}/sentinel-evidence/
           if-no-files-found: warn
           retention-days: 7
+  linux-installed-review:
+    # Installed lifecycle is permitted only on the same disposable hosted development runner.
+    if: github.event_name == 'push' && github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/m0.17-native-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build inactive packages without elevation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          test "$(cat /proc/1/comm)" = systemd
+          out="$RUNNER_TEMP/sentinel-installed-packages"
+          epoch=$(git show -s --format=%ct HEAD)
+          /usr/bin/python3 packaging/linux/build_deb.py "$out" --epoch "$epoch"
+          /usr/bin/python3 packaging/linux/review/build_review_deb.py "$out" --epoch "$epoch"
+          mkdir -p "$RUNNER_TEMP/sentinel-installed-evidence"
+          sha256sum "$out"/*.deb | tee "$RUNNER_TEMP/sentinel-installed-evidence/package-hashes.txt"
+          /usr/bin/python3 -m py_compile tools/smoke_installed_review.py
+      - name: Actual apt and systemd lifecycle, no firewall operation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          out="$RUNNER_TEMP/sentinel-installed-packages"
+          sudo -n /usr/bin/env RUNNER_ENVIRONMENT="$RUNNER_ENVIRONMENT" GITHUB_REPOSITORY="$GITHUB_REPOSITORY" GITHUB_EVENT_NAME="$GITHUB_EVENT_NAME" GITHUB_REF="$GITHUB_REF" /usr/bin/python3 -I -B tools/smoke_installed_review.py --authorized-disposable-host "$out"/nyx-sentinel-preview_*.deb "$out"/nyx-sentinel-review-preview_*.deb 2>&1 | tee "$RUNNER_TEMP/sentinel-installed-evidence/lifecycle.txt"
+      - name: Retain installed lifecycle evidence (no packages)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-installed-review-evidence
+          path: ${{ runner.temp }}/sentinel-installed-evidence/
+          if-no-files-found: warn
+          retention-days: 7
