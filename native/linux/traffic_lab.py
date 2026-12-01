@@ -21,6 +21,7 @@ from nyx_sentinel.enforcement import build_plan
 from nyx_sentinel.lab_control import encode_plan
 from nyx_sentinel.ranges import parse_list
 from lab_trial import system_binary
+from native.linux.authenticated_trial import bounded_line
 from native.linux.table_inventory import parse_table_inventory, find_trial, verify_absent, TableIdentity
 from native.linux.drop_counters import read_snapshot, counter_delta
 
@@ -82,6 +83,73 @@ with socket.socket(family, socket.SOCK_DGRAM) as s:
         raise RuntimeError('short datagram send')
 '''
 
+# Separate real unprivileged process, intentionally independent from the
+# server's Python protocol implementation. Never imports the privileged code.
+AUTH_CLIENT = r'''
+import json, os, re, socket, struct, sys
+directory, digest, count, lease, mode = sys.argv[1:]
+count, lease = int(count), int(lease)
+assert os.geteuid() in (65533, 65534) and os.getegid() == 65534
+with open('/proc/self/status') as f:
+    caps = dict(line.split(':', 1) for line in f if line.startswith(('CapEff:', 'CapPrm:')))
+assert all(int(caps[k], 16) == 0 for k in ('CapEff', 'CapPrm'))
+def exact(s, n):
+    raw = b''
+    while len(raw) < n:
+        part = s.recv(n - len(raw))
+        if not part:
+            raise EOFError('closed')
+        raw += part
+    return raw
+def request(s, obj):
+    raw = json.dumps(obj, separators=(',', ':')).encode('ascii')
+    s.sendall(struct.pack('!I', len(raw)) + raw)
+    n, = struct.unpack('!I', exact(s, 4))
+    assert 0 < n <= 4096
+    return json.loads(exact(s, n))
+def expect_closed(s, obj):
+    try:
+        request(s, obj)
+    except (EOFError, ConnectionResetError, BrokenPipeError):
+        return
+    raise RuntimeError('unexpected response to unauthorized request')
+def expected(state, challenge=None):
+    return dict(state=state, digest=digest, challenge=challenge,
+                prefix_count=count, lease_seconds=lease,
+                mode='ISOLATED_NATIVE_LAB', traffic_verified=False)
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+    s.settimeout(25)
+    s.connect(directory + '/review.sock')
+    pid, uid, gid = struct.unpack('iII', s.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12))
+    assert pid > 0 and uid == 0
+    if mode == 'wrong-uid':
+        expect_closed(s, {'op': 'status'})
+        print('CLIENT_WRONG_UID_REFUSED', flush=True)
+    else:
+        status = request(s, {'op': 'status'})
+        challenge = status['challenge']
+        assert isinstance(challenge, str) and re.fullmatch('[a-f0-9]{64}', challenge)
+        assert status == expected('READY_FOR_REVIEW', challenge)
+        request_obj = dict(op='activate', digest=digest, challenge=challenge)
+        if mode in ('wrong-digest', 'wrong-challenge'):
+            field = 'digest' if mode == 'wrong-digest' else 'challenge'
+            value = request_obj[field]
+            request_obj[field] = ('1' if value[0] == '0' else '0') + value[1:]
+            expect_closed(s, request_obj)
+            print('CLIENT_ACTIVATION_REFUSED', flush=True)
+        else:
+            assert request(s, request_obj) == expected('ACTIVE_REPORTED')
+            print('CLIENT_ACTIVE_REPORTED', flush=True)
+            assert sys.stdin.readline() == mode + '\n'
+            if mode == 'cancel':
+                assert request(s, {'op': 'cancel'}) == expected('CANCELLED')
+                print('CLIENT_CANCELLED', flush=True)
+            elif mode == 'disconnect':
+                print('CLIENT_DISCONNECTED', flush=True)
+            else:
+                raise RuntimeError('invalid test mode')
+'''
+
 
 def ready_line(child, seconds=5):
     # No buffered reads: preserve exactly the first complete marker and ensure
@@ -106,6 +174,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('--isolated-lab', action='store_true', required=True)
     modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--authenticated', action='store_true', help='exercise real separate-UID authenticated native worker in the same isolated topology')
     modes.add_argument('--baseline-only', action='store_true', help='prove isolated TCP/UDP connectivity only; never invoke nft')
     modes.add_argument('--crash-lease', choices=('in', 'out'),
                        help='kill one real trial worker and measure timed-entry restoration; retain table until private namespace teardown')
@@ -129,7 +198,7 @@ def main():
     token = secrets.token_hex(5)
     a, b = 'nyx-a-' + token, 'nyx-b-' + token
     va, vb = 'na' + token, 'nb' + token
-    children, namespaces = [], []
+    children, namespaces, service_dirs = [], [], []
     env = dict(os.environ, PYTHONPATH=str(ROOT))
     results = []
     def run(*parts, timeout=10):
@@ -139,6 +208,16 @@ def main():
                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         children.append(child)
         return child
+    def auth_client(directory, plan, mode, uid=65534):
+        child = subprocess.Popen(
+            [sys.executable, '-I', '-B', '-u', '-c', AUTH_CLIENT, str(directory),
+             plan.digest, str(plan.prefix_count), str(plan.lease_seconds), mode],
+            cwd='/', env={'PATH': '/usr/bin:/usr/sbin', 'LC_ALL': 'C'},
+            user=uid, group=65534, extra_groups=(), stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        children.append(child)
+        return child
+
     def read_kernel_inventory(ns):
         # Independent direct kernel read, no nft subprocess or shared JSON parser.
         result = run('netns', 'exec', ns, sys.executable, '-m',
@@ -230,8 +309,37 @@ def main():
                 path = Path(d) / f'{direction}.json'
                 path.write_bytes(encode_plan(plan))
                 launch_time = time.monotonic()
-                trial = spawn(a, sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'), str(path),
-                              '--approve-digest', plan.digest, '--isolated-lab')
+                client = None
+                if args.authenticated:
+                    directory = Path(tempfile.mkdtemp(prefix='nyx-auth-', dir='/run'))
+                    service_dirs.append(directory)
+                    os.chown(directory, 0, 65534)
+                    directory.chmod(0o750)
+                    approved = directory / 'approved-plan.json'
+                    approved.write_bytes(encode_plan(plan))
+                    approved.chmod(0o600)
+                    trial = spawn(a, sys.executable, '-u', '-m', 'native.linux.authenticated_trial',
+                                  '--isolated-lab', '--directory', str(directory),
+                                  '--approve-digest', plan.digest, '--client-uid', '65534',
+                                  '--client-gid', '65534')
+                    if bounded_line(trial.stdout) != b'AUTH_NATIVE_READY\n':
+                        raise RuntimeError('authenticated native service readiness missing')
+                    for mode, uid, marker in (
+                        ('wrong-uid', 65533, 'CLIENT_WRONG_UID_REFUSED\n'),
+                        ('wrong-digest', 65534, 'CLIENT_ACTIVATION_REFUSED\n'),
+                        ('wrong-challenge', 65534, 'CLIENT_ACTIVATION_REFUSED\n'),
+                    ):
+                        denied = auth_client(directory, plan, mode, uid)
+                        out, err = denied.communicate(timeout=5)
+                        if denied.returncode or err or out != marker or read_kernel_inventory(a):
+                            raise RuntimeError(f'{direction}-{mode}: native refusal unconfirmed: {out} {err}')
+                        results.append({'test': f'{direction}-auth-{mode}', 'result': 'PASS'})
+                        print(f'{direction}-auth-{mode} PASS', flush=True)
+                    client_mode = 'cancel' if direction == 'in' else 'disconnect'
+                    client = auth_client(directory, plan, client_mode)
+                else:
+                    trial = spawn(a, sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'), str(path),
+                                  '--approve-digest', plan.digest, '--isolated-lab')
                 # Require the runner's exact new identity, then independently
                 # confirm it with nft before traffic. A pre-existing prefix
                 # match is not readiness. Read a bounded single ready line.
@@ -262,6 +370,11 @@ def main():
                 # Corroborate the directional UDP results before any TCP
                 # trials can increment the same aggregate counters. The lab
                 # is disconnected and carries only controlled synthetic flows.
+                if client is not None:
+                    if bounded_line(client.stdout) != b'CLIENT_ACTIVE_REPORTED\n':
+                        raise RuntimeError('unprivileged authenticated activation not confirmed')
+                    results.append({'test': f'{direction}-auth-active', 'result': 'PASS'})
+                    print(f'{direction}-auth-active PASS', flush=True)
                 before = read_snapshot(read_nft, identity, direction, (4, 6))
                 udp_matrix(direction, blocked_direction=direction)
                 after = read_snapshot(read_nft, identity, direction, (4, 6))
@@ -319,9 +432,18 @@ def main():
                                     'table_removed': False})
                     print('CRASH_LEASE_RESTORED_TABLE_RETAINED; private namespace teardown only', flush=True)
                     continue
-                trial.send_signal(signal.SIGTERM)
-                out, err = trial.communicate(timeout=15)
-                if trial.returncode or err or out != 'TRIAL_TABLE_REMOVED; verify actual connectivity separately\n':
+                if client is not None:
+                    out, err = client.communicate(input=client_mode + '\n', timeout=18)
+                    marker = 'CLIENT_CANCELLED\n' if client_mode == 'cancel' else 'CLIENT_DISCONNECTED\n'
+                    if client.returncode or err or out != marker:
+                        raise RuntimeError('authenticated client completion unconfirmed: ' + out + err)
+                    out, err = trial.communicate(timeout=18)
+                    expected_cleanup = 'AUTH_NATIVE_CLEANUP_CONFIRMED; independent traffic proof required\n'
+                else:
+                    trial.send_signal(signal.SIGTERM)
+                    out, err = trial.communicate(timeout=15)
+                    expected_cleanup = 'TRIAL_TABLE_REMOVED; verify actual connectivity separately\n'
+                if trial.returncode or err or out != expected_cleanup:
                     raise RuntimeError('cleanup not confirmed: ' + out + err)
                 inventory = read_nft(['-j', '-a', 'list', 'tables'])
                 if inventory.returncode or inventory.stderr or not verify_absent(parse_table_inventory(inventory.stdout), identity):
@@ -331,6 +453,11 @@ def main():
                 for ns, addr, tag in ((a, B4, 'out-v4'), (a, B6, 'out-v6'), (b, A4, 'in-v4'), (b, A6, 'in-v6')):
                     probe(ns, addr, 38453, True, direction + '-rollback-' + tag)
                 udp_matrix(direction + '-rollback')
+                if client is not None:
+                    if (directory / 'review.sock').exists():
+                        raise RuntimeError('authenticated socket cleanup unconfirmed')
+                    results.append({'test': f'{direction}-auth-{client_mode}-cleanup', 'result': 'PASS'})
+                    print(f'{direction}-auth-{client_mode}-cleanup PASS', flush=True)
     finally:
         for child in reversed(children):
             if child.poll() is None:
@@ -338,6 +465,8 @@ def main():
                 try: child.communicate(timeout=5)
                 except subprocess.TimeoutExpired:
                     child.kill(); child.communicate(timeout=5)
+        for directory in service_dirs:
+            shutil.rmtree(directory)
         cleanup_failures = []
         for ns in reversed(namespaces):
             try: run('netns', 'delete', ns)
@@ -345,12 +474,15 @@ def main():
         if cleanup_failures:
             raise RuntimeError('namespace cleanup unconfirmed: ' + ', '.join(cleanup_failures))
     print(json.dumps({'status': 'BASELINE_ONLY_PASS' if args.baseline_only else
-                                 'ENGINEERING_CRASH_LEASE_PASS' if args.crash_lease else 'ENGINEERING_TRAFFIC_PASS',
+                                 'ENGINEERING_CRASH_LEASE_PASS' if args.crash_lease else
+                                 'ENGINEERING_AUTH_NATIVE_PASS' if args.authenticated else 'ENGINEERING_TRAFFIC_PASS',
                       'checks': results,
                       'scope': ('isolated Linux TCP/UDP connectivity only; no nft or firewall enforcement'
                                 if args.baseline_only else
                                 'isolated hard-kill lease restoration with table retained until namespace teardown; no production cleanup/QA approval'
-                                if args.crash_lease else 'isolated Linux TCP/one-way UDP and independent drop counters; no production/QA approval')}, indent=2))
+                                if args.crash_lease else
+                                'isolated real authenticated worker, separate unprivileged UID, packet/counter/cleanup proof; no production/QA approval'
+                                if args.authenticated else 'isolated Linux TCP/one-way UDP and independent drop counters; no production/QA approval')}, indent=2))
     return 0
 
 if __name__ == '__main__':
