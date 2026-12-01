@@ -372,10 +372,11 @@ def main():
                       ((args.crash_lease, None),) if args.crash_lease else
                       (('in', 'cancel'), ('out', 'disconnect')) if scale_raw is not None else
                       (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal'),
-                       ('out', 'supervisor-kill'), ('in', 'expiry')) if args.authenticated else
+                       ('out', 'supervisor-kill'), ('in', 'expiry'),
+                       ('out', 'network-change')) if args.authenticated else
                       (('in', None), ('out', None)))
             for direction, client_mode in trials:
-                label = direction + '-' + client_mode if client_mode in ('signal', 'supervisor-kill', 'expiry') else direction
+                label = direction + '-' + client_mode if client_mode in ('signal', 'supervisor-kill', 'expiry', 'network-change') else direction
                 if read_kernel_inventory(a):
                     raise RuntimeError('fresh trial namespace must have empty kernel table inventory')
                 plan = build_plan(parse_list(f'{B4}\n{B6}'.encode()), essential=[A4, A6],
@@ -447,7 +448,7 @@ def main():
                             raise RuntimeError(f'{direction}-{mode}: native refusal unconfirmed: {out} {err}')
                         results.append({'test': f'{label}-auth-{mode}', 'result': 'PASS'})
                         print(f'{label}-auth-{mode} PASS', flush=True)
-                    client = auth_client(directory, plan, 'signal' if client_mode in ('supervisor-kill', 'expiry') else client_mode)
+                    client = auth_client(directory, plan, 'signal' if client_mode in ('supervisor-kill', 'expiry', 'network-change') else client_mode)
                 else:
                     trial = spawn(a, sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'), str(path),
                                   '--approve-digest', plan.digest, '--isolated-lab')
@@ -613,6 +614,24 @@ def main():
                             raise RuntimeError('client did not observe natural expiry closure')
                         results.append({'test': label + '-idle-client-closed-at-approved-lease', 'result': 'PASS'})
                         print(label + '-idle-client-closed-at-approved-lease PASS', flush=True)
+                    elif client_mode == 'network-change':
+                        # Trigger a real route-netlink address notification only
+                        # inside the already disconnected lab namespace. No default
+                        # route, direct firewall command, signal or client cancel.
+                        if client.poll() is not None or trial.poll() is not None:
+                            raise RuntimeError('client/service not live before network change')
+                        if time.monotonic() >= launch_time + plan.lease_seconds - 15:
+                            raise RuntimeError('insufficient pre-expiry time for invalidation')
+                        run('-n', a, 'addr', 'add', '192.0.2.254/32', 'dev', 'lo')
+                        out, err = trial.communicate(timeout=8)
+                        if (time.monotonic() >= launch_time + plan.lease_seconds
+                                or client.poll() is not None or trial.returncode or err
+                                or out != 'AUTH_NATIVE_CLEANUP_CONFIRMED; independent traffic proof required\n'):
+                            raise RuntimeError('network invalidation did not settle before lease expiry: ' + out + err)
+                        client_out, client_err = client.communicate(input='signal\n', timeout=5)
+                        if client.returncode or client_err or client_out != 'CLIENT_SERVICE_STOPPED\n':
+                            raise RuntimeError('client did not observe network invalidation closure')
+                        run('-n', a, 'addr', 'del', '192.0.2.254/32', 'dev', 'lo')
                     elif client_mode == 'signal':
                         # Keep the authenticated client connected and idle. The
                         # service must clean up on SIGTERM, not on peer close.

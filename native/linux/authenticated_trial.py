@@ -22,6 +22,7 @@ import time
 from native.linux.lab_trial import verify_isolation, system_binary, read_inventory
 from native.linux.table_inventory import find_trial, verify_absent
 from nyx_sentinel.lab_control import _unique_pairs
+from nyx_sentinel.linux_network_events import NetworkChangeLatch
 from nyx_sentinel.review_broker import LinuxReviewListener, _identity
 from nyx_sentinel.review_service import load_service_plan, service_lock
 from nyx_sentinel.service_admission import AdmissionError, MAX_MESSAGE
@@ -49,8 +50,9 @@ def bounded_line(pipe, timeout=12):
 
 class NativeGeneration:
     """One exact UID, one approved digest, one non-reusable native generation."""
-    def __init__(self, plan, directory, client_uid):
+    def __init__(self, plan, directory, client_uid, *, network_latch):
         self.plan, self.directory = plan, directory
+        self.network_latch = network_latch
         self.client_uid = _identity(client_uid)
         if self.client_uid == 0:
             raise AdmissionError('separate unprivileged client UID required')
@@ -66,7 +68,12 @@ class NativeGeneration:
         self.token = secrets.token_hex(32)
         return self.token
 
+    def network_invalidated(self):
+        return self.network_latch.poll(0) is not None
+
     def _start(self):
+        if self.network_invalidated():
+            raise AdmissionError('network generation invalidated before admission')
         # Original guard remains authoritative before every worker admission.
         verify_isolation()
         if read_inventory(self.nft):
@@ -88,6 +95,11 @@ class NativeGeneration:
             raise RuntimeError('unconfirmed native table identity')
         self.identity = identity
         self.state = 'ACTIVE_REPORTED'
+        # A change during the worker transaction must settle the exact owned
+        # table before an activation acknowledgement can be returned.
+        if self.network_invalidated():
+            self._stop()
+            raise AdmissionError('network generation invalidated during activation')
         # Not a packet verdict. The supervisor independently checks the table
         # and verifies actual traffic/counters before accepting the lab.
         print(raw.decode('ascii').rstrip(), flush=True)
@@ -171,15 +183,17 @@ def main():
         stop = True
     for sig in (signal.SIGTERM, signal.SIGINT):
         signal.signal(sig, request_stop)
-    with service_lock(args.directory, service_uid=0):
+    # Subscribe before loading the pinned generation. This does not claim
+    # complete essential endpoint coverage or atomicity with the kernel commit.
+    with NetworkChangeLatch() as latch, service_lock(args.directory, service_uid=0):
         plan = load_service_plan(args.directory, service_uid=0, digest=args.approve_digest)
-        generation = NativeGeneration(plan, args.directory, args.client_uid)
+        generation = NativeGeneration(plan, args.directory, args.client_uid, network_latch=latch)
         listener = LinuxReviewListener(args.directory, generation, service_uid=0,
                                        client_gid=args.client_gid)
         with listener:
             print('AUTH_NATIVE_READY', flush=True)
             deadline = time.monotonic() + 40
-            while not stop and generation.state == 'READY_FOR_REVIEW':
+            while not stop and not generation.network_invalidated() and generation.state == 'READY_FOR_REVIEW':
                 left = deadline - time.monotonic()
                 if left <= 0:
                     break
@@ -187,7 +201,7 @@ def main():
                     listener.serve_one(accept_timeout=min(0.25, left),
                                        session_timeout=min(30, left),
                                        active_timeout=plan.lease_seconds,
-                                       stop=lambda: stop or generation.worker_finished())
+                                       stop=lambda: stop or generation.network_invalidated() or generation.worker_finished())
                 except socket.timeout:
                     pass
         if generation.state != 'CANCELLED':

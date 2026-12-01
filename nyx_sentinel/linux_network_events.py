@@ -4,7 +4,8 @@ Subscribe BEFORE collecting essential endpoint inventory. Any change, message
 loss, unexpected sender or socket failure permanently invalidates the latch.
 Quiet only means no notification observed; it is not an atomic inventory proof.
 No packet capture, payload retention, netlink requests or firewall operations.
-Read-only client-side use only; no privileged service integration.
+Read-only observation; the isolated authenticated service also uses the latch
+as a one-shot settlement trigger. No production service authorization.
 """
 from __future__ import annotations
 from dataclasses import dataclass
