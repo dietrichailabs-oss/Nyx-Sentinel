@@ -60,7 +60,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        trial: [traffic, crash-in, crash-out]
+        trial: [traffic, crash-in, crash-out, authenticated]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -87,6 +87,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/sentinel-evidence"
           case "$TRIAL" in
             traffic) args=(--traffic) ;;
+            authenticated) args=(--authenticated) ;;
             crash-in) args=(--crash-lease in) ;;
             crash-out) args=(--crash-lease out) ;;
             *) exit 2 ;;
