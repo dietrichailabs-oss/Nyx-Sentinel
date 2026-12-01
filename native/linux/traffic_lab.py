@@ -4,6 +4,7 @@ Run only on an authorized disposable Linux test host with trusted source.
 """
 from __future__ import annotations
 import argparse
+from ipaddress import ip_network
 import json
 import os
 from pathlib import Path
@@ -17,7 +18,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from nyx_sentinel.country import CountryStore
+from nyx_sentinel.country import CountryStore, MAX_DOWNLOAD_BYTES, parse_country
 from nyx_sentinel.enforcement import build_plan
 from nyx_sentinel.lab_control import encode_plan
 from nyx_sentinel.ranges import parse_list
@@ -208,7 +209,10 @@ def main():
     modes.add_argument('--baseline-only', action='store_true', help='prove isolated TCP/UDP connectivity only; never invoke nft')
     modes.add_argument('--crash-lease', choices=('in', 'out'),
                        help='kill one real trial worker and measure timed-entry restoration; retain table until private namespace teardown')
+    p.add_argument('--country-scale-ru', type=Path, help='local public RU provider JSON, no fetch inside lab; authenticated mode only')
     args = p.parse_args()
+    if args.country_scale_ru is not None and not args.authenticated:
+        p.error('country scale requires authenticated mode')
     if os.geteuid() != 0:
         raise RuntimeError('authorized root lab required')
     ip = system_binary('ip')
@@ -225,6 +229,28 @@ def main():
                                                capture_output=True, check=True, text=True, timeout=5).stdout)
             if any(r.get('dst') in ('default', '0.0.0.0/0', '::/0') for r in routes):
                 raise RuntimeError('baseline refuses default routes')
+    # Real public provider addresses are used only inside this disconnected
+    # topology. Select three hosts in one subnet, explicitly exempt A and C.
+    # No protected range, broad-prefix or backend limit is changed.
+    global A4, B4, C4, A6, B6, C6
+    scale_raw = None
+    if args.country_scale_ru is not None:
+        from native.linux.lab_trial import verify_isolation
+        verify_isolation()
+        with args.country_scale_ru.open('rb') as stream:
+            scale_raw = stream.read(MAX_DOWNLOAD_BYTES + 1)
+        scale_feed = parse_country(scale_raw, 'RU')
+        def hosts(prefixes, floor):
+            for prefix in prefixes:
+                network = ip_network(prefix, strict=True)
+                if network.prefixlen <= floor:
+                    return tuple(str(network.network_address + i) for i in (1, 2, 3))
+            raise RuntimeError('provider lacks a suitable isolated test subnet')
+        A4, B4, C4 = hosts(scale_feed.ipv4, 29)
+        A6, B6, C6 = hosts(scale_feed.ipv6, 64)
+        print(json.dumps({'country_scale_source': 'RU', 'source_sha256': scale_feed.digest,
+                          'cached_ipv4': len(scale_feed.ipv4), 'cached_ipv6': len(scale_feed.ipv6),
+                          'scope': 'disconnected lab only'}), flush=True)
     token = secrets.token_hex(5)
     a, b = 'nyx-a-' + token, 'nyx-b-' + token
     va, vb = 'na' + token, 'nb' + token
@@ -344,6 +370,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix='nyx-traffic-') as d:
             trials = (() if args.baseline_only else
                       ((args.crash_lease, None),) if args.crash_lease else
+                      (('in', 'cancel'), ('out', 'disconnect')) if scale_raw is not None else
                       (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal'),
                        ('out', 'supervisor-kill'), ('in', 'expiry')) if args.authenticated else
                       (('in', None), ('out', None)))
@@ -365,15 +392,31 @@ def main():
                         'prefixes': {'ipv4': [x + '/32' for x in (A4, B4, C4)],
                                      'ipv6': [x + '/128' for x in (A6, B6, C6)]},
                     }
-                    feed = store.put('US', json.dumps(fixture).encode('utf-8'))
-                    store.set_staged(['US'])
+                    code = 'RU' if scale_raw is not None else 'US'
+                    feed = store.put(code, scale_raw if scale_raw is not None else json.dumps(fixture).encode('utf-8'))
+                    store.set_staged([code])
                     compiled = store.compile_staged(
                         essential=(A4, A6), exceptions=(C4, C6),
                         directions=(direction,), lease_seconds=plan.lease_seconds)
-                    if (compiled.sources != (('US', feed.digest),)
-                            or compiled.plan.ipv4 != plan.ipv4
-                            or compiled.plan.ipv6 != plan.ipv6):
-                        raise RuntimeError('staged country policy does not preserve exact lab block and exceptions')
+                    if compiled.sources != ((code, feed.digest),):
+                        raise RuntimeError('staged country provenance mismatch')
+                    if scale_raw is None:
+                        if compiled.plan.ipv4 != plan.ipv4 or compiled.plan.ipv6 != plan.ipv6:
+                            raise RuntimeError('staged country policy does not preserve exact lab block and exceptions')
+                    else:
+                        from ipaddress import ip_address
+                        from nyx_sentinel.enforcement import MAX_WINDOWS_FILTERS
+                        def includes(address, prefixes):
+                            return any(ip_address(address) in ip_network(p) for p in prefixes)
+                        for local, listed, control, prefixes in ((A4, B4, C4, compiled.plan.ipv4),
+                                                                  (A6, B6, C6, compiled.plan.ipv6)):
+                            if not includes(listed, prefixes) or includes(local, prefixes) or includes(control, prefixes):
+                                raise RuntimeError('country scale test addresses are not exactly classified')
+                        if compiled.plan.prefix_count <= MAX_WINDOWS_FILTERS:
+                            raise RuntimeError('provider plan is not a large-list capacity trial')
+                        print(json.dumps({'country_scale_plan': code, 'direction': direction,
+                                          'source_sha256': feed.digest, 'plan_sha256': compiled.plan.digest,
+                                          'ipv4': len(compiled.plan.ipv4), 'ipv6': len(compiled.plan.ipv6)}), flush=True)
                     plan = compiled.plan
                 path = Path(d) / f'{direction}.json'
                 path.write_bytes(encode_plan(plan))
@@ -620,7 +663,7 @@ def main():
                     if args.authenticated and client_mode in ('cancel', 'disconnect'):
                         # Reached only after listed packet denial, allowed
                         # exception traffic, counters and independent rollback.
-                        marker = label + '-staged-country-native-packets-exceptions-cleanup'
+                        marker = label + ('-real-ru-scale-native-packets-exceptions-cleanup' if scale_raw is not None else '-staged-country-native-packets-exceptions-cleanup')
                         results.append({'test': marker, 'result': 'PASS'})
                         print(marker, 'PASS', flush=True)
     finally:
@@ -640,6 +683,7 @@ def main():
             raise RuntimeError('namespace cleanup unconfirmed: ' + ', '.join(cleanup_failures))
     print(json.dumps({'status': 'BASELINE_ONLY_PASS' if args.baseline_only else
                                  'ENGINEERING_CRASH_LEASE_PASS' if args.crash_lease else
+                                 'ENGINEERING_AUTH_RU_SCALE_PASS' if scale_raw is not None else
                                  'ENGINEERING_AUTH_NATIVE_PASS' if args.authenticated else 'ENGINEERING_TRAFFIC_PASS',
                       'checks': results,
                       'scope': ('isolated Linux TCP/UDP connectivity only; no nft or firewall enforcement'

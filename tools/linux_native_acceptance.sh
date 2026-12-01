@@ -13,6 +13,7 @@ shift
 case "$1:$#" in
     --traffic:1) shift ;;
     --authenticated:1) ;;
+    --authenticated:3) [ "$2" = --country-scale-ru ] && [ -f "$3" ] || exit 2 ;;
     --crash-lease:2) [ "$2" = in ] || [ "$2" = out ] || exit 2 ;;
     *) echo 'Invalid acceptance mode' >&2; exit 2 ;;
 esac

@@ -11,6 +11,10 @@ on:
       - 'nyx_sentinel/policy.py'
       - 'nyx_sentinel/ranges.py'
       - 'nyx_sentinel/lab_control.py'
+      - 'native/linux/traffic_lab.py'
+      - 'native/linux/authenticated_trial.py'
+      - 'native/linux/lab_trial.py'
+      - 'tools/linux_native_acceptance.sh'
 permissions:
   contents: read
 jobs:
@@ -36,5 +40,38 @@ jobs:
         with:
           name: country-scale-readonly-evidence
           path: ${{ runner.temp }}/sentinel-country-scale/report.json
+          if-no-files-found: warn
+          retention-days: 7
+  provider-linux-native-ru:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Fetch and validate public feed before isolated native test
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/sentinel-ru-scale-evidence"
+          /usr/bin/python3 -c 'from pathlib import Path; import sys; from nyx_sentinel.country import download_country, parse_country; raw=download_country("RU", timeout=30); parse_country(raw, "RU"); Path(sys.argv[1]).write_bytes(raw)' "$RUNNER_TEMP/sentinel-ru-scale.json"
+      - name: Exercise actual authenticated native large-country packet and rollback path
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -x /usr/bin/unshare
+          sudo -n /bin/sh tools/linux_native_acceptance.sh --authorized-disposable-host --authenticated --country-scale-ru "$RUNNER_TEMP/sentinel-ru-scale.json" 2>&1 | tee "$RUNNER_TEMP/sentinel-ru-scale-evidence/lab.txt"
+          grep -q '"status": "ENGINEERING_AUTH_RU_SCALE_PASS"' "$RUNNER_TEMP/sentinel-ru-scale-evidence/lab.txt"
+      - name: Remove raw provider input
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/sentinel-ru-scale.json"
+      - name: Retain native lab report only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: country-ru-native-scale-evidence
+          path: ${{ runner.temp }}/sentinel-ru-scale-evidence/lab.txt
           if-no-files-found: warn
           retention-days: 7
