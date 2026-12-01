@@ -17,6 +17,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from nyx_sentinel.country import CountryStore
 from nyx_sentinel.enforcement import build_plan
 from nyx_sentinel.lab_control import encode_plan
 from nyx_sentinel.ranges import parse_list
@@ -352,6 +353,28 @@ def main():
                     raise RuntimeError('fresh trial namespace must have empty kernel table inventory')
                 plan = build_plan(parse_list(f'{B4}\n{B6}'.encode()), essential=[A4, A6],
                                   directions=[direction], lease_seconds=20 if client_mode == 'expiry' else 60)
+                if args.authenticated and client_mode in ('cancel', 'disconnect'):
+                    # Exercise actual staged-country compilation through the
+                    # authenticated worker, not a second simulated policy.
+                    # Synthetic catalogue only: these addresses are never
+                    # routed outside the original disconnected namespaces.
+                    store = CountryStore(Path(d) / 'country-fixture')
+                    fixture = {
+                        'country': 'Synthetic lab fixture (not geographic data)',
+                        'countryCode': 'US',
+                        'prefixes': {'ipv4': [x + '/32' for x in (A4, B4, C4)],
+                                     'ipv6': [x + '/128' for x in (A6, B6, C6)]},
+                    }
+                    feed = store.put('US', json.dumps(fixture).encode('utf-8'))
+                    store.set_staged(['US'])
+                    compiled = store.compile_staged(
+                        essential=(A4, A6), exceptions=(C4, C6),
+                        directions=(direction,), lease_seconds=plan.lease_seconds)
+                    if (compiled.sources != (('US', feed.digest),)
+                            or compiled.plan.ipv4 != plan.ipv4
+                            or compiled.plan.ipv6 != plan.ipv6):
+                        raise RuntimeError('staged country policy does not preserve exact lab block and exceptions')
+                    plan = compiled.plan
                 path = Path(d) / f'{direction}.json'
                 path.write_bytes(encode_plan(plan))
                 launch_time = time.monotonic()
@@ -584,6 +607,12 @@ def main():
                     print(f'{label}-auth-{client_mode}-cleanup PASS', flush=True)
                     if client_mode == 'cancel':
                         results.append({'test': 'application-client-cancel-and-independent-cleanup', 'result': 'PASS'})
+                    if args.authenticated and client_mode in ('cancel', 'disconnect'):
+                        # Reached only after listed packet denial, allowed
+                        # exception traffic, counters and independent rollback.
+                        marker = label + '-staged-country-native-packets-exceptions-cleanup'
+                        results.append({'test': marker, 'result': 'PASS'})
+                        print(marker, 'PASS', flush=True)
     finally:
         for child in reversed(children):
             if child.poll() is None:
