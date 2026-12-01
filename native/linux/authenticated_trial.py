@@ -140,6 +140,12 @@ class NativeGeneration:
                 'prefix_count': self.plan.prefix_count, 'lease_seconds': self.plan.lease_seconds,
                 'mode': 'ISOLATED_NATIVE_LAB', 'traffic_verified': False}
 
+    def worker_finished(self):
+        # A naturally expired or failed worker must not leave the authenticated
+        # transport open with a stale ACTIVE_REPORTED state. close() still
+        # demands the exact cleanup report and independent table absence.
+        return self.worker is not None and self.worker.poll() is not None
+
     def close(self, token):
         if token != self.token:
             return
@@ -179,7 +185,8 @@ def main():
                     break
                 try:
                     listener.serve_one(accept_timeout=min(0.25, left),
-                                       session_timeout=min(30, left), stop=lambda: stop)
+                                       session_timeout=min(30, left),
+                                       stop=lambda: stop or generation.worker_finished())
                 except socket.timeout:
                     pass
         if generation.state != 'CANCELLED':

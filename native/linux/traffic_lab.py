@@ -344,14 +344,14 @@ def main():
             trials = (() if args.baseline_only else
                       ((args.crash_lease, None),) if args.crash_lease else
                       (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal'),
-                       ('out', 'supervisor-kill')) if args.authenticated else
+                       ('out', 'supervisor-kill'), ('in', 'expiry')) if args.authenticated else
                       (('in', None), ('out', None)))
             for direction, client_mode in trials:
-                label = direction + '-' + client_mode if client_mode in ('signal', 'supervisor-kill') else direction
+                label = direction + '-' + client_mode if client_mode in ('signal', 'supervisor-kill', 'expiry') else direction
                 if read_kernel_inventory(a):
                     raise RuntimeError('fresh trial namespace must have empty kernel table inventory')
                 plan = build_plan(parse_list(f'{B4}\n{B6}'.encode()), essential=[A4, A6],
-                                  directions=[direction], lease_seconds=60)
+                                  directions=[direction], lease_seconds=20 if client_mode == 'expiry' else 60)
                 path = Path(d) / f'{direction}.json'
                 path.write_bytes(encode_plan(plan))
                 launch_time = time.monotonic()
@@ -381,7 +381,7 @@ def main():
                             raise RuntimeError(f'{direction}-{mode}: native refusal unconfirmed: {out} {err}')
                         results.append({'test': f'{label}-auth-{mode}', 'result': 'PASS'})
                         print(f'{label}-auth-{mode} PASS', flush=True)
-                    client = auth_client(directory, plan, 'signal' if client_mode == 'supervisor-kill' else client_mode)
+                    client = auth_client(directory, plan, 'signal' if client_mode in ('supervisor-kill', 'expiry') else client_mode)
                 else:
                     trial = spawn(a, sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'), str(path),
                                   '--approve-digest', plan.digest, '--isolated-lab')
@@ -518,6 +518,25 @@ def main():
                             raise RuntimeError('client did not observe supervisor crash')
                         results.append({'test': label + '-worker-settled-table-absent-before-lease', 'result': 'PASS'})
                         print(label + '-worker-settled-table-absent-before-lease PASS', flush=True)
+                    elif client_mode == 'expiry':
+                        # Neither signal the supervisor nor let the connected
+                        # client request cancellation. Require the real worker
+                        # to expire, settle and close the authenticated channel
+                        # before the independent 30-second session deadline.
+                        if client.poll() is not None or trial.poll() is not None:
+                            raise RuntimeError('client/service not live before natural expiry')
+                        if time.monotonic() >= launch_time + plan.lease_seconds:
+                            raise RuntimeError('packet evidence did not precede natural expiry')
+                        out, err = trial.communicate(timeout=max(0.1, ready_time + 25 - time.monotonic()))
+                        if time.monotonic() < launch_time + plan.lease_seconds:
+                            raise RuntimeError('native service closed before approved lease elapsed')
+                        if client.poll() is not None or trial.returncode or err or out != 'AUTH_NATIVE_CLEANUP_CONFIRMED; independent traffic proof required\n':
+                            raise RuntimeError('natural expiry cleanup not confirmed: ' + out + err)
+                        client_out, client_err = client.communicate(input='signal\n', timeout=5)
+                        if client.returncode or client_err or client_out != 'CLIENT_SERVICE_STOPPED\n':
+                            raise RuntimeError('client did not observe natural expiry closure')
+                        results.append({'test': label + '-idle-client-closed-before-session-deadline', 'result': 'PASS'})
+                        print(label + '-idle-client-closed-before-session-deadline PASS', flush=True)
                     elif client_mode == 'signal':
                         # Keep the authenticated client connected and idle. The
                         # service must clean up on SIGTERM, not on peer close.
