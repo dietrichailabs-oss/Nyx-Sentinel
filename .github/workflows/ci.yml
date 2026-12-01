@@ -144,3 +144,59 @@ jobs:
           path: ${{ runner.temp }}/sentinel-installed-evidence/
           if-no-files-found: warn
           retention-days: 7
+
+  linux-installed-native-lab:
+    if: github.event_name == 'push' && github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/m0.17-native-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build inactive native lab package and validate inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          out="$RUNNER_TEMP/sentinel-native-package"
+          mkdir -p "$RUNNER_TEMP/sentinel-native-installed-evidence"
+          /usr/bin/python3 packaging/linux/build_native_lab_deb.py "$out" --epoch "$(git show -s --format=%ct HEAD)"
+          sha256sum "$out"/*.deb | tee "$RUNNER_TEMP/sentinel-native-installed-evidence/package-sha256.txt"
+          dpkg-deb --contents "$out"/*.deb | tee "$RUNNER_TEMP/sentinel-native-installed-evidence/contents.txt"
+          dpkg-deb --ctrl-tarfile "$out"/*.deb | tar -tf - | tee "$RUNNER_TEMP/sentinel-native-installed-evidence/control.txt"
+          test "$(grep -vcE '^\./$|^\./control$' "$RUNNER_TEMP/sentinel-native-installed-evidence/control.txt" || true)" = 0
+      - name: Install exact payload, execute guarded native lab, remove package
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          for dep in python3 nftables iproute2 util-linux; do
+            test "$(dpkg-query -W -f='${db:Status-Status}' "$dep")" = installed
+          done
+          pkg=nyx-sentinel-native-lab
+          root="/usr/lib/$pkg"
+          ! dpkg-query -W "$pkg" >/dev/null 2>&1
+          test ! -e "$root"
+          sudo -n true
+          cleanup() { sudo -n dpkg --purge "$pkg"; }
+          trap cleanup EXIT
+          sudo -n dpkg -i "$RUNNER_TEMP/sentinel-native-package/"*.deb
+          test "$(dpkg-query -W -f='${db:Status-Status}' "$pkg")" = installed
+          test -z "$(find "$root" \( ! -user root -o -perm /022 -o -type l \) -print)"
+          test -z "$(sudo -n dpkg --verify "$pkg")"
+          sudo -n /bin/sh "$root/tools/linux_native_acceptance.sh" --authorized-disposable-host --authenticated 2>&1 | tee "$RUNNER_TEMP/sentinel-native-installed-evidence/lab.txt"
+          cleanup
+          trap - EXIT
+          test ! -e "$root"
+          ! dpkg-query -W "$pkg" >/dev/null 2>&1
+          echo INSTALLED_NATIVE_LAB_REMOVED | tee "$RUNNER_TEMP/sentinel-native-installed-evidence/removal.txt"
+      - name: Retain installed native lab evidence (no package)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-installed-native-lab-evidence
+          path: ${{ runner.temp }}/sentinel-native-installed-evidence/
+          if-no-files-found: warn
+          retention-days: 7
