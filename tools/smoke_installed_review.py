@@ -140,7 +140,12 @@ def main():
     attempted_install = False
     try:
         attempted_install = True
-        command("apt-get", "-y", "--no-install-recommends", "--no-download", "install",
+        # The hosted Ubuntu image lacks the desktop Tk/psutil dependencies.
+        # Refresh signed distribution metadata and allow normal apt downloads;
+        # do not disable signature verification or dependency checks.
+        command("apt-get", "-o", "Acquire::Retries=2", "update", timeout=180,
+                env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
+        command("apt-get", "-o", "Acquire::Retries=2", "-y", "--no-install-recommends", "install",
                 *map(str, paths), timeout=180, env={**os.environ, "DEBIAN_FRONTEND": "noninteractive"})
         require(all(installed(p) for p in PACKAGES), "package installation not confirmed")
         command("systemctl", "daemon-reload")
