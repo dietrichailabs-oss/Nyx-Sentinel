@@ -53,6 +53,7 @@ class NativeGeneration:
     def __init__(self, plan, directory, client_uid, *, network_latch):
         self.plan, self.directory = plan, directory
         self.network_latch = network_latch
+        self._network_reported = False
         self.client_uid = _identity(client_uid)
         if self.client_uid == 0:
             raise AdmissionError('separate unprivileged client UID required')
@@ -69,7 +70,22 @@ class NativeGeneration:
         return self.token
 
     def network_invalidated(self):
-        return self.network_latch.poll(0) is not None
+        event = self.network_latch.poll(0)
+        if event is None:
+            return False
+        # Diagnostic only: do not suppress a notification or delay settlement
+        # if recording fails. The directory is the protected, per-trial root.
+        if not self._network_reported:
+            self._network_reported = True
+            try:
+                fd = os.open(self.directory / 'network-invalidation.json',
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+                with os.fdopen(fd, 'w', encoding='ascii') as stream:
+                    json.dump({'reason': event.reason,
+                               'message_types': event.message_types}, stream)
+            except OSError:
+                print('AUTH_NATIVE_DIAGNOSTIC_UNAVAILABLE', file=sys.stderr, flush=True)
+        return True
 
     def _start(self):
         if self.network_invalidated():

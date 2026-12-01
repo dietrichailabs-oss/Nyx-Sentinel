@@ -1,7 +1,9 @@
 import unittest
+import json
 from datetime import date
 from ipaddress import ip_network
-from nyx_sentinel.registry_coverage import Allocation, parse_snapshot, _prove
+from nyx_sentinel.registry_coverage import (Allocation, Snapshot, REGISTRIES,
+                                            parse_snapshot, _prove, broad_prefix_evidence)
 
 
 class RegistryCoverageTests(unittest.TestCase):
@@ -63,3 +65,33 @@ class RegistryCoverageTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             parse_snapshot(raw.replace(b"apnic", b"arin"), "arin",
                            today=date(2026, 12, 1))
+
+    def test_partition_discloses_failed_parent_without_salvaging_nested_prefix(self):
+        # 8/7 fails because 9/8 is unallocated, even if a nested raw
+        # 8/8 were independently covered. The separate 12/7 passes.
+        raw = json.dumps({"countryCode": "US", "prefixes": {
+            "ipv4": ["8.0.0.0/7", "8.0.0.0/8", "12.0.0.0/7",
+                     "15.0.0.0/24"],
+            "ipv6": ["2400::/27", "2600::/32"]}}).encode()
+        def allocation(cidr, status):
+            net = ip_network(cidr)
+            return Allocation(net.version, int(net.network_address),
+                              int(net.broadcast_address), "US", status)
+        rows = (allocation("8.0.0.0/8", "assigned"),
+                allocation("9.0.0.0/8", "reserved"),
+                allocation("12.0.0.0/7", "allocated"))
+        snapshots = tuple(Snapshot(name, date(2026, 12, 1), "0" * 64,
+                                   rows if name == "arin" else ())
+                          for name in sorted(REGISTRIES))
+        report = broad_prefix_evidence(raw, "US", snapshots)
+        self.assertEqual(report["status"], "NOT_CORROBORATED")
+        v4 = report["disjoint_provider_union_partition"]["4"]
+        self.assertEqual(v4["corroborated_broad"]["prefixes"], ["12.0.0.0/7"])
+        self.assertEqual(v4["unverified_broad"]["prefixes"], ["8.0.0.0/7"])
+        self.assertEqual(v4["narrow_not_assessed"]["addresses"], "256")
+        v6 = report["disjoint_provider_union_partition"]["6"]
+        self.assertEqual(v6["unverified_broad"]["prefixes"], ["2400::/27"])
+        self.assertEqual(v6["narrow_not_assessed"]["prefix_count"], 1)
+        for family, partition in report["disjoint_provider_union_partition"].items():
+            self.assertEqual(sum(int(v["addresses"]) for v in partition.values()),
+                             int(report["raw_union_addresses"][family]))

@@ -158,18 +158,49 @@ def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, .
     rows = tuple(r for s in snapshots for r in s.records)
     checks = []
     union_sizes = {}
+    partition = {}
     for family, items in networks.items():
         union = tuple(collapse_addresses(items))
         union_sizes[str(family)] = str(sum(n.num_addresses for n in union))
         broad = {n for n in (*items, *union) if n.prefixlen < (8 if family == 4 else 28)}
         if len(broad) > 1024:
             raise ValueError("broad evidence work budget")
+        outcomes = {}
         for net in sorted(broad):
+            outcomes[net] = _prove(net, country, rows)
             checks.append({"prefix": str(net), "addresses": str(net.num_addresses),
-                           "result": _prove(net, country, rows)})
+                           "result": outcomes[net]})
+        # The canonical provider union is disjoint. Partition it without
+        # splitting a failed broad prefix into smaller admissible prefixes.
+        # A passed nested raw prefix cannot hide its failed union parent.
+        # Narrow ranges are explicitly NOT independently assessed here.
+        qualified, refused, narrow = [], [], []
+        for net in union:
+            if net not in broad:
+                narrow.append(net)
+            elif outcomes[net] == "CORROBORATED_REGISTRATION":
+                qualified.append(net)
+            else:
+                refused.append(net)
+        def summary(items, *, disclose):
+            entry = {"prefix_count": len(items),
+                     "addresses": str(sum(n.num_addresses for n in items)),
+                     "canonical_sha256": sha256(
+                         "".join(str(n) + "\\n" for n in items).encode("ascii")).hexdigest()}
+            if disclose:
+                entry["prefixes"] = [str(n) for n in items]
+            return entry
+        partition[str(family)] = {
+            "corroborated_broad": summary(qualified, disclose=True),
+            "unverified_broad": summary(refused, disclose=True),
+            "narrow_not_assessed": summary(narrow, disclose=False),
+        }
+        if sum(int(entry["addresses"]) for entry in partition[str(family)].values()) != int(union_sizes[str(family)]):
+            raise ValueError("provider partition coverage mismatch")
     return {"country": country, "source_sha256": sha256(raw).hexdigest(),
             "raw_prefix_count": count, "raw_union_addresses": union_sizes,
             "broad_checks": checks,
+            "disjoint_provider_union_partition": partition,
             "status": ("CORROBORATED_BROAD_ONLY" if checks and all(
                 c["result"] == "CORROBORATED_REGISTRATION" for c in checks)
                 else "NOT_CORROBORATED" if checks else "NO_BROAD_PREFIXES"),
