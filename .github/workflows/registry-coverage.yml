@@ -1,0 +1,35 @@
+name: Sentinel registry allocation corroboration
+on:
+  push:
+    branches: [engineering/m0.17-native-ci]
+    paths:
+      - '.github/workflows/registry-coverage.yml'
+      - 'nyx_sentinel/registry_coverage.py'
+      - 'tools/assess_registry_coverage.py'
+      - 'tests/test_registry_coverage.py'
+permissions:
+  contents: read
+jobs:
+  registry-evidence:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test exact interval and failure semantics
+        run: python -m unittest discover -s tests -p test_registry_coverage.py -v
+      - name: Corroborate public country prefixes with RIR data
+        run: python -m tools.assess_registry_coverage --report "$RUNNER_TEMP/registry-coverage/report.json"
+      - name: Retain evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: registry-allocation-evidence
+          path: ${{ runner.temp }}/registry-coverage/report.json
+          if-no-files-found: warn
+          retention-days: 7
