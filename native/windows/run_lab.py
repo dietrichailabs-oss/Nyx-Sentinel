@@ -11,7 +11,7 @@ import re
 import subprocess
 import sys
 from nyx_sentinel.lab_control import (load_approved_plan, approved_wfp_payload,
-                                      classify_wfp, LabState)
+                                      classify_wfp, LabState, wfp_probe_filter_count)
 
 
 def read_capture(stream):
@@ -31,11 +31,19 @@ def run():
     p.add_argument('--helper-sha256', required=True)
     p.add_argument('--transcript-out', type=Path, help='exclusive raw worker stdout file in trusted lab directory')
     p.add_argument('--isolated-lab', action='store_true', required=True)
+    p.add_argument('--grouping-probe', type=int, choices=(1, 32), help='experimental comparison only; never qualifies enforcement')
     args = p.parse_args()
     if os.name != 'nt' or not ctypes.windll.shell32.IsUserAnAdmin():
         raise RuntimeError('requires a manually elevated isolated Windows lab')
     plan = load_approved_plan(args.plan, args.approve_digest)
     payload = approved_wfp_payload(plan, args.approve_digest)
+    command_args = ['--isolated-lab']
+    if args.grouping_probe is not None:
+        if args.transcript_out is None:
+            raise RuntimeError('grouping experiment requires exclusive transcript capture')
+        expected = wfp_probe_filter_count(plan, args.grouping_probe)
+        print(f'GROUP_PROBE_EXPECTED_FILTERS {expected}; packet equivalence NOT ESTABLISHED', flush=True)
+        command_args.append(f'--grouping-probe={args.grouping_probe}')
     helper = args.helper.resolve(strict=True)
     if not helper.is_file() or helper.name.lower() != 'nyx-sentinel-wfp-trial.exe':
         raise RuntimeError('expected reviewed WFP helper executable')
@@ -51,7 +59,7 @@ def run():
     # mutation. This survives ordinary worker loss, not guaranteed host/power loss.
     # Trusted operator must ensure the destination directory is ACL-protected.
     with (args.transcript_out.open('x+b') if args.transcript_out else nullcontext(None)) as capture:
-        child = subprocess.Popen([str(helper), '--isolated-lab'], stdin=subprocess.PIPE,
+        child = subprocess.Popen([str(helper), *command_args], stdin=subprocess.PIPE,
                                  stdout=capture if capture is not None else subprocess.PIPE, stderr=subprocess.PIPE, text=True,
                                  encoding='ascii', errors='replace', cwd=str(helper.parent))
         try:
@@ -74,6 +82,14 @@ def run():
                 print('STOP_UNCONFIRMED: worker termination not settled', file=sys.stderr)
                 return 2
             print('STOP_UNCONFIRMED: helper terminated; verify WFP cleanup and connectivity', file=sys.stderr)
+            return 2
+        if args.grouping_probe is not None:
+            print(stdout, end='')
+            if stderr:
+                print(stderr, end='', file=sys.stderr)
+            # Do not let an experimental helper transcript qualify native
+            # semantics, even on a clean exit and known-key readback.
+            print(f'GROUP_PROBE_UNQUALIFIED: helper exit={child.returncode}; independent packet and cleanup evidence required')
             return 2
         report = classify_wfp(plan, child.returncode, stdout, stderr)
         print(stdout, end='')

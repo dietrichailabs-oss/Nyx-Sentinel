@@ -6,7 +6,7 @@ import unittest
 from unittest.mock import patch
 from nyx_sentinel.enforcement import build_plan
 from nyx_sentinel.lab_control import (encode_plan, decode_plan, load_approved_plan,
-    approved_wfp_payload, classify_wfp, LabState)
+    approved_wfp_payload, classify_wfp, LabState, wfp_probe_filter_count)
 from nyx_sentinel.ranges import parse_list, ListError
 
 
@@ -59,6 +59,20 @@ class LabControlTests(unittest.TestCase):
     def test_payload_requires_approval(self):
         with self.assertRaises(ListError): approved_wfp_payload(self.plan, '0' * 64)
         self.assertIn('NYX_SENTINEL_LAB_V2', approved_wfp_payload(self.plan, self.plan.digest))
+
+    def test_group_probe_count_preserves_family_direction_and_ceiling(self):
+        plan = build_plan(parse_list(b'11.0.0.5\n11.0.0.7\n2606:4700::123\n2606:4700::125'),
+                          essential=['11.0.0.1'])
+        self.assertEqual(wfp_probe_filter_count(plan, 1), 8)
+        self.assertEqual(wfp_probe_filter_count(plan, 32), 4)
+        for invalid in (True, 0, 64):
+            with self.assertRaises(ListError):
+                wfp_probe_filter_count(plan, invalid)
+        with patch('nyx_sentinel.enforcement.MAX_WINDOWS_FILTERS', 3), self.assertRaises(ListError):
+            wfp_probe_filter_count(plan, 32)
+
+    def test_group_probe_evidence_never_normal_acceptance(self):
+        self.assert_stop(self.transcript() + ['WFP_GROUP_PROBE native_packet_equivalence=NOT_ESTABLISHED'])
 
     def transcript(self):
         count = self.plan.prefix_count * len(self.plan.directions)

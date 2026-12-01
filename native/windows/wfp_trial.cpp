@@ -8,6 +8,7 @@
 #include <fwpmu.h>
 #include <rpc.h>
 #include <objbase.h>
+#include <psapi.h>
 #include <array>
 #include <cstring>
 #include <cstdio>
@@ -24,7 +25,20 @@ struct Prefix {
     unsigned length;
     std::array<unsigned char, 16> bytes{};
 };
-struct Rule { bool inbound; Prefix prefix; GUID key{}; UINT64 id = 0; };
+struct Rule {
+    bool inbound; Prefix prefix; GUID key{}; UINT64 id = 0;
+    std::vector<Prefix> additional{};
+    size_t size() const { return 1 + additional.size(); }
+    const Prefix& at(size_t i) const { return i == 0 ? prefix : additional.at(i-1); }
+};
+static SIZE_T private_bytes() {
+    PROCESS_MEMORY_COUNTERS_EX memory{};
+    memory.cb = sizeof(memory);
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(),
+            reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&memory), sizeof(memory)))
+        throw std::runtime_error("probe process memory query failed");
+    return memory.PrivateUsage;
+}
 
 static Prefix parse_prefix(const std::string& s) {
     auto slash = s.find('/');
@@ -128,6 +142,17 @@ static UINT32 v4_address(const Prefix& p) {
 static UINT32 v4_mask(const Prefix& p) {
     return p.length ? (0xffffffffu << (32-p.length)) : 0u;
 }
+static bool condition_matches(const FWPM_FILTER_CONDITION0& condition, const Prefix& p) {
+    if (!IsEqualGUID(condition.fieldKey, FWPM_CONDITION_IP_REMOTE_ADDRESS) ||
+        condition.matchType != FWP_MATCH_EQUAL) return false;
+    const auto& value = condition.conditionValue;
+    if (p.family == AF_INET)
+        return value.type == FWP_V4_ADDR_MASK && value.v4AddrMask &&
+            value.v4AddrMask->addr == v4_address(p) && value.v4AddrMask->mask == v4_mask(p);
+    return value.type == FWP_V6_ADDR_MASK && value.v6AddrMask &&
+        value.v6AddrMask->prefixLength == p.length &&
+        std::memcmp(value.v6AddrMask->addr, p.bytes.data(), 16) == 0;
+}
 static void verify_known_objects(HANDLE engine, const GUID& sublayer, const std::vector<Rule>& rules) {
     FWPM_SUBLAYER0* raw_layer = nullptr;
     DWORD result = FwpmSubLayerGetByKey0(engine, &sublayer, &raw_layer);
@@ -145,22 +170,21 @@ static void verify_known_objects(HANDLE engine, const GUID& sublayer, const std:
             !IsEqualGUID(filter->subLayerKey, sublayer) || !IsEqualGUID(filter->layerKey, rule_layer(rule)) ||
             filter->flags != 0 || filter->providerKey || filter->providerData.size != 0 ||
             filter->rawContext != 0 || filter->action.type != FWP_ACTION_BLOCK ||
-            filter->numFilterConditions != 1 || !filter->filterCondition)
+            filter->numFilterConditions != rule.size() || !filter->filterCondition)
             throw std::runtime_error("filter readback mismatch");
-        const auto& condition = filter->filterCondition[0];
-        if (!IsEqualGUID(condition.fieldKey, FWPM_CONDITION_IP_REMOTE_ADDRESS) ||
-            condition.matchType != FWP_MATCH_EQUAL)
-            throw std::runtime_error("condition readback mismatch");
-        const auto& p = rule.prefix;
-        const auto& value = condition.conditionValue;
-        if (p.family == AF_INET) {
-            if (value.type != FWP_V4_ADDR_MASK || !value.v4AddrMask ||
-                value.v4AddrMask->addr != v4_address(p) || value.v4AddrMask->mask != v4_mask(p))
-                throw std::runtime_error("IPv4 readback mismatch");
-        } else if (value.type != FWP_V6_ADDR_MASK || !value.v6AddrMask ||
-                   value.v6AddrMask->prefixLength != p.length ||
-                   std::memcmp(value.v6AddrMask->addr, p.bytes.data(), 16) != 0) {
-            throw std::runtime_error("IPv6 readback mismatch");
+        // WFP may return conditions in a different order. Require a bijection,
+        // never merely a matching count. All conditions have the same field.
+        std::vector<bool> matched(rule.size(), false);
+        for (size_t i = 0; i < rule.size(); ++i) {
+            bool found = false;
+            for (size_t j = 0; j < rule.size(); ++j) {
+                if (!matched[j] && condition_matches(filter->filterCondition[i], rule.at(j))) {
+                    matched[j] = true;
+                    found = true;
+                    break;
+                }
+            }
+            if (!found) throw std::runtime_error("exact condition readback mismatch");
         }
     }
 }
@@ -181,9 +205,9 @@ static void observe(const GUID& sublayer, const std::vector<Rule>& rules, bool a
 }
 static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
     FWPM_FILTER0 filter{};
-    FWPM_FILTER_CONDITION0 condition{};
-    FWP_V4_ADDR_AND_MASK v4{};
-    FWP_V6_ADDR_AND_MASK v6{};
+    std::vector<FWPM_FILTER_CONDITION0> conditions(rule.size());
+    std::vector<FWP_V4_ADDR_AND_MASK> v4(rule.size());
+    std::vector<FWP_V6_ADDR_AND_MASK> v6(rule.size());
     wchar_t title[] = L"Nyx Sentinel isolated trial block";
     filter.displayData.name = title;
     filter.filterKey = rule.key;
@@ -191,21 +215,24 @@ static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
     filter.subLayerKey = sublayer;
     filter.action.type = FWP_ACTION_BLOCK;
     filter.weight.type = FWP_EMPTY;
-    filter.numFilterConditions = 1;
-    filter.filterCondition = &condition;
-    condition.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
-    condition.matchType = FWP_MATCH_EQUAL;
-    const Prefix& p = rule.prefix;
-    if (p.family == AF_INET) {
-        v4.addr = v4_address(p);
-        v4.mask = v4_mask(p);
-        condition.conditionValue.type = FWP_V4_ADDR_MASK;
-        condition.conditionValue.v4AddrMask = &v4;
-    } else {
-        std::memcpy(v6.addr, p.bytes.data(), 16);
-        v6.prefixLength = static_cast<UINT8>(p.length);
-        condition.conditionValue.type = FWP_V6_ADDR_MASK;
-        condition.conditionValue.v6AddrMask = &v6;
+    filter.numFilterConditions = static_cast<UINT32>(rule.size());
+    filter.filterCondition = conditions.data();
+    for (size_t i = 0; i < rule.size(); ++i) {
+        auto& condition = conditions[i];
+        condition.fieldKey = FWPM_CONDITION_IP_REMOTE_ADDRESS;
+        condition.matchType = FWP_MATCH_EQUAL;
+        const Prefix& p = rule.at(i);
+        if (p.family == AF_INET) {
+            v4[i].addr = v4_address(p);
+            v4[i].mask = v4_mask(p);
+            condition.conditionValue.type = FWP_V4_ADDR_MASK;
+            condition.conditionValue.v4AddrMask = &v4[i];
+        } else {
+            std::memcpy(v6[i].addr, p.bytes.data(), 16);
+            v6[i].prefixLength = static_cast<UINT8>(p.length);
+            condition.conditionValue.type = FWP_V6_ADDR_MASK;
+            condition.conditionValue.v6AddrMask = &v6[i];
+        }
     }
     // No permit, callout, boot-time, persistent, or clear-action-right flags.
     check(FwpmFilterAdd0(engine, &filter, nullptr, &rule.id), "FwpmFilterAdd0");
@@ -213,8 +240,18 @@ static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
 }
 int main(int argc, char** argv) {
     try {
-        if (argc != 2 || std::string(argv[1]) != "--isolated-lab")
+        if ((argc != 2 && argc != 3) || std::string(argv[1]) != "--isolated-lab")
             throw std::runtime_error("manual isolated-lab confirmation required");
+        // Explicit experimental comparison only. Normal admission, 4096
+        // total address conditions and lease caps remain identical.
+        unsigned group_size = 1;
+        const bool probe = argc == 3;
+        if (probe) {
+            const std::string mode(argv[2]);
+            if (mode == "--grouping-probe=32") group_size = 32;
+            else if (mode != "--grouping-probe=1")
+                throw std::runtime_error("invalid grouping experiment");
+        }
         // Read from a trusted local administrator's reviewed plan; never from GUI IPC.
         std::string magic, dir, text, extra;
         unsigned lease = 0, count = 0;
@@ -230,9 +267,19 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("invalid or duplicate rule");
             auto p = parse_prefix(text);
             check_block(p);
-            rules.push_back({dir == "in", p});
+            const bool inbound = dir == "in";
+            if (probe && !rules.empty() && rules.back().inbound == inbound &&
+                rules.back().prefix.family == p.family && rules.back().size() < group_size)
+                rules.back().additional.push_back(p);
+            else
+                rules.push_back({inbound, p});
         }
         if (std::cin >> extra) throw std::runtime_error("trailing plan data");
+        size_t condition_count = 0;
+        for (const auto& rule : rules) condition_count += rule.size();
+        if (condition_count != count || rules.empty() || rules.size() > 4096)
+            throw std::runtime_error("group inventory mismatch");
+        const SIZE_T memory_before = probe ? private_bytes() : 0;
         Session engine;
         FWPM_SESSION0 session{};
         wchar_t session_name[] = L"Nyx Sentinel isolated lab dynamic session";
@@ -255,6 +302,7 @@ int main(int argc, char** argv) {
             std::cout << "WFP_V2_FILTER_KEY " << key_text(rule.key) << '\n';
         std::cout << std::flush;
         if (!std::cout) throw std::runtime_error("planned key evidence output failed before mutation");
+        const ULONGLONG install_start = GetTickCount64();
         wchar_t layer_name[] = L"Nyx Sentinel isolated lab sublayer";
         layer.displayData.name = layer_name;
         layer.weight = 0x0100;
@@ -268,7 +316,17 @@ int main(int argc, char** argv) {
         const ULONGLONG deadline = GetTickCount64() + ULONGLONG(lease) * 1000u;
         check(FwpmTransactionCommit0(engine.handle), "FwpmTransactionCommit0");
         engine.transaction = false;
+        const ULONGLONG committed_at = GetTickCount64();
         observe(layer.subLayerKey, rules, false);
+        if (probe) {
+            std::cout << "WFP_GROUP_PROBE group_size=" << group_size
+                      << " conditions=" << condition_count << " filters=" << rules.size()
+                      << " install_ms=" << committed_at - install_start
+                      << " readback_ms=" << GetTickCount64() - committed_at
+                      << " helper_private_bytes_before=" << memory_before
+                      << " helper_private_bytes_active=" << private_bytes()
+                      << " native_packet_equivalence=NOT_ESTABLISHED\n";
+        }
         for (const auto& rule : rules)
             std::cout << "WFP_V2_FILTER_READBACK " << key_text(rule.key) << ' ' << rule.id << '\n';
         const ULONGLONG now = GetTickCount64();
@@ -277,9 +335,14 @@ int main(int argc, char** argv) {
         // Re-evaluate after output; do not add verification time to the lease.
         const ULONGLONG after_output = GetTickCount64();
         if (after_output < deadline) Sleep(static_cast<DWORD>(deadline - after_output));
+        const ULONGLONG rollback_start = GetTickCount64();
         check(FwpmEngineClose0(engine.handle), "FwpmEngineClose0");
         engine.handle = nullptr;
         observe(layer.subLayerKey, rules, true);
+        if (probe) {
+            std::cout << "WFP_GROUP_PROBE close_and_absence_ms=" << GetTickCount64() - rollback_start
+                      << " helper_private_bytes_after=" << private_bytes() << '\n';
+        }
         WSACleanup();
         std::cout << "WFP_V2_ABSENT " << key_text(layer.subLayerKey) << ' ' << rules.size() << '\n';
         return 0;

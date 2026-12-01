@@ -136,3 +136,15 @@ def approved_wfp_payload(plan: BlockPlan, approved_digest: str) -> str:
     if type(approved_digest) is not str or not secrets.compare_digest(plan.digest, approved_digest):
         raise ListError('reviewed plan digest does not match')
     return render_wfp(plan)
+
+
+def wfp_probe_filter_count(plan: BlockPlan, group_size: int) -> int:
+    """Expected contiguous groups for a bounded isolated comparison only."""
+    validate_plan(plan)
+    if type(group_size) is not int or group_size not in (1, 32):
+        raise ListError('unsupported experimental group size')
+    # Preserve the old condition ceiling; no renderer limit bypass.
+    render_wfp(plan)
+    return len(plan.directions) * sum(
+        (len(prefixes) + group_size - 1) // group_size
+        for prefixes in (plan.ipv4, plan.ipv6))

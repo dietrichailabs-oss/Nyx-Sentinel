@@ -11,7 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-from nyx_sentinel.lab_control import load_approved_plan
+from nyx_sentinel.lab_control import load_approved_plan, wfp_probe_filter_count
 
 MAX_TRANSCRIPT = 1024 * 1024
 GUID = r'[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}'
@@ -100,12 +100,15 @@ def main():
     p.add_argument('--observer', type=Path, required=True)
     p.add_argument('--observer-sha256', required=True)
     p.add_argument('--isolated-lab', action='store_true', required=True)
+    p.add_argument('--grouping-probe', type=int, choices=(1, 32), help='read-only experimental known-key inventory')
     a = p.parse_args()
     if os.name != 'nt':
         raise RuntimeError('requires an isolated Windows lab')
     plan = load_approved_plan(a.plan, a.approve_digest)
     raw = verified_bytes(a.transcript, a.transcript_sha256, MAX_TRANSCRIPT)
-    keys = extract_keys(raw, plan.prefix_count * len(plan.directions))
+    count = (plan.prefix_count * len(plan.directions) if a.grouping_probe is None
+             else wfp_probe_filter_count(plan, a.grouping_probe))
+    keys = extract_keys(raw, count)
     observer = a.observer.resolve(strict=True)
     if observer.name.lower() != 'nyx-sentinel-wfp-inventory.exe':
         raise ValueError('expected dedicated read-only inventory executable')
