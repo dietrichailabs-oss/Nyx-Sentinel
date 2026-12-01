@@ -19,3 +19,12 @@ target_link_libraries(nyx-sentinel-wfp-inventory PRIVATE fwpuclnt rpcrt4 ole32)
 if(MSVC)
   target_compile_options(nyx-sentinel-wfp-inventory PRIVATE /W4 /sdl)
 endif()
+
+# Hosted read-only proof target shares actual construction, excludes mutating entry.
+add_executable(nyx-sentinel-wfp-readonly wfp_trial.cpp)
+target_compile_features(nyx-sentinel-wfp-readonly PRIVATE cxx_std_17)
+target_compile_definitions(nyx-sentinel-wfp-readonly PRIVATE _WIN32_WINNT=0x0A00 UNICODE _UNICODE NYX_WFP_READ_ONLY)
+target_link_libraries(nyx-sentinel-wfp-readonly PRIVATE fwpuclnt ws2_32 rpcrt4 ole32)
+if(MSVC)
+  target_compile_options(nyx-sentinel-wfp-readonly PRIVATE /W4 /sdl)
+endif()

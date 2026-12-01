@@ -203,7 +203,8 @@ static void observe(const GUID& sublayer, const std::vector<Rule>& rules, bool a
     check(FwpmEngineClose0(observer.handle), "close observer");
     observer.handle = nullptr;
 }
-static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
+template<class Visitor>
+static void with_rule_filter(const GUID& sublayer, const Rule& rule, Visitor visit) {
     FWPM_FILTER0 filter{};
     std::vector<FWPM_FILTER_CONDITION0> conditions(rule.size());
     std::vector<FWP_V4_ADDR_AND_MASK> v4(rule.size());
@@ -235,8 +236,14 @@ static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
         }
     }
     // No permit, callout, boot-time, persistent, or clear-action-right flags.
-    check(FwpmFilterAdd0(engine, &filter, nullptr, &rule.id), "FwpmFilterAdd0");
-    if (!rule.id) throw std::runtime_error("invalid returned filter ID");
+    visit(filter);
+}
+#ifndef NYX_WFP_READ_ONLY
+static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
+    with_rule_filter(sublayer, rule, [&](FWPM_FILTER0& filter) {
+        check(FwpmFilterAdd0(engine, &filter, nullptr, &rule.id), "FwpmFilterAdd0");
+        if (!rule.id) throw std::runtime_error("invalid returned filter ID");
+    });
 }
 int main(int argc, char** argv) {
     try {
@@ -351,3 +358,84 @@ int main(int argc, char** argv) {
         return 2;
     }
 }
+
+#else
+// Hosted evidence target: write-capable trial entry point is not compiled.
+// No filter, sublayer, provider, callout or firewall writes.
+int main() {
+    try {
+        WSADATA wsa{};
+        if (WSAStartup(MAKEWORD(2,2), &wsa) != 0) throw std::runtime_error("WSAStartup");
+        Session engine;
+        FWPM_SESSION0 session{};
+        session.txnWaitTimeoutInMSec = 5000;
+        check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &engine.handle), "read-only open");
+        check(FwpmTransactionBegin0(engine.handle, FWPM_TXN_READ_ONLY), "read-only transaction");
+        engine.transaction = true;
+        unsigned cases = 0;
+        for (bool inbound : {false,true}) for (int family : {AF_INET,AF_INET6}) {
+            const char* first = family == AF_INET ? "8.8.8.0/24" : "2606:4700:1000::/48";
+            const char* second = family == AF_INET ? "8.8.10.0/24" : "2606:4700:1002::/48";
+            Rule rule{inbound, parse_prefix(first)};
+            check_block(rule.prefix);
+            auto extra = parse_prefix(second); check_block(extra);
+            FWPM_LAYER0* raw = nullptr;
+            check(FwpmLayerGetByKey0(engine.handle, &rule_layer(rule), &raw), "layer lookup");
+            std::unique_ptr<FWPM_LAYER0,WfpFree> layer(raw);
+            if (!layer || !IsEqualGUID(layer->layerKey, rule_layer(rule)) || !layer->field)
+                throw std::runtime_error("layer metadata unavailable");
+            bool remote = false;
+            for (UINT32 i=0; i<layer->numFields; ++i)
+                if (layer->field[i].fieldKey && IsEqualGUID(*layer->field[i].fieldKey, FWPM_CONDITION_IP_REMOTE_ADDRESS)) remote=true;
+            if (!remote) throw std::runtime_error("remote-address condition unavailable");
+            // Enumerate an existing bounded page at this layer. Emit count only.
+            FWPM_FILTER_ENUM_TEMPLATE0 query{};
+            query.layerKey = rule_layer(rule);
+            query.enumType = FWP_FILTER_ENUM_FULLY_CONTAINED;
+            query.actionMask = 0xffffffffu;
+            HANDLE enumeration = nullptr;
+            check(FwpmFilterCreateEnumHandle0(engine.handle, &query, &enumeration), "filter enum open");
+            FWPM_FILTER0** rows = nullptr; UINT32 count = 0;
+            DWORD result = FwpmFilterEnum0(engine.handle, enumeration, 64, &rows, &count);
+            if (rows) { void* mem=rows; FwpmFreeMemory0(&mem); }
+            check(FwpmFilterDestroyEnumHandle0(engine.handle, enumeration), "filter enum close");
+            check(result, "filter enum");
+            std::cout << "WFP_READ_LAYER " << (inbound?"in":"out") << " IPv" << (family==AF_INET?4:6)
+                      << " enum_page_count=" << count << " (bounded, not total)\n";
+            for (unsigned group : {1u,32u}) {
+                rule.additional.clear();
+                if (group==32) rule.additional.push_back(extra);
+                GUID dummy{};
+                with_rule_filter(dummy, rule, [&](FWPM_FILTER0& filter) {
+                    if (!IsEqualGUID(filter.layerKey, rule_layer(rule)) ||
+                        filter.action.type != FWP_ACTION_BLOCK || filter.flags ||
+                        filter.numFilterConditions != rule.size() || !filter.filterCondition)
+                        throw std::runtime_error("in-memory filter mismatch");
+                    for (size_t i=0;i<rule.size();++i)
+                        if (!condition_matches(filter.filterCondition[i],rule.at(i)))
+                            throw std::runtime_error("in-memory address mismatch");
+                    if (group==32 && condition_matches(filter.filterCondition[0],extra))
+                        throw std::runtime_error("distinct prefix collapsed");
+                });
+                ++cases;
+            }
+        }
+        unsigned refused=0;
+        for (const char* bad : {"0.0.0.0/0","10.0.0.0/8","8.8.8.1/24","::/0","fe80::/64","2606:4700::/16"}) {
+            try { check_block(parse_prefix(bad)); }
+            catch (const std::runtime_error&) { ++refused; }
+        }
+        if (refused!=6 || cases!=8) throw std::runtime_error("local validation coverage mismatch");
+        check(FwpmTransactionCommit0(engine.handle), "finish read-only transaction");
+        engine.transaction=false;
+        check(FwpmEngineClose0(engine.handle), "close read-only session");
+        engine.handle=nullptr;
+        WSACleanup();
+        std::cout << "WFP_READ_ONLY_PASS layers=4 construction=8 refused=6 native_classification=NOT_RUN mutation=NONE\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << "WFP_READ_ONLY_STOP: " << e.what() << '\n';
+        return 2;
+    }
+}
+#endif

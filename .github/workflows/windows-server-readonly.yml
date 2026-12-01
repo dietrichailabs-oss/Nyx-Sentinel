@@ -1,0 +1,67 @@
+name: Sentinel Server 2022 read-only WFP evidence
+on:
+  push:
+    branches: [engineering/m0.17-native-ci]
+    paths:
+      - 'native/windows/**'
+      - '.github/workflows/windows-server-readonly.yml'
+permissions:
+  contents: read
+jobs:
+  wfp-readonly:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push' && github.ref == 'refs/heads/engineering/m0.17-native-ci'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Build only read-only target and inspect PE import table
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $out = Join-Path $env:RUNNER_TEMP 'sentinel-wfp-readonly'
+          New-Item -ItemType Directory -Path "$out/evidence" | Out-Null
+          cmake -S native/windows -B "$out/build" -G 'Visual Studio 17 2022' -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build "$out/build" --config Release --target nyx-sentinel-wfp-readonly
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $exe = "$out/build/Release/nyx-sentinel-wfp-readonly.exe"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vs = & $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          $dump = Get-ChildItem "$vs/VC/Tools/MSVC/*/bin/Hostx64/x64/dumpbin.exe" | Sort-Object FullName -Descending | Select-Object -First 1
+          if (-not $dump) { throw 'dumpbin required' }
+          $imports = & $dump.FullName /imports $exe
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $imports | Set-Content "$out/evidence/imports.txt"
+          # Fail closed: only enumerated WFP read APIs may be imported.
+          $allowed = @('FwpmEngineOpen0','FwpmEngineClose0','FwpmTransactionBegin0','FwpmTransactionCommit0','FwpmTransactionAbort0','FwpmLayerGetByKey0','FwpmFilterCreateEnumHandle0','FwpmFilterEnum0','FwpmFilterDestroyEnumHandle0','FwpmFreeMemory0','FwpmFilterGetByKey0','FwpmSubLayerGetByKey0')
+          $actual = @([regex]::Matches(($imports -join "`n"),'\bFwpm[A-Za-z0-9_]+\b') | ForEach-Object Value | Sort-Object -Unique)
+          if (-not $actual -or @($actual | Where-Object { $_ -cnotin $allowed }).Count) { throw 'Unexpected WFP import; execution refused' }
+          foreach ($required in @('FwpmLayerGetByKey0','FwpmFilterEnum0','FwpmTransactionBegin0')) { if ($required -cnotin $actual) { throw 'Required WFP read API missing' } }
+          [ordered]@{commit=$env:GITHUB_SHA; exe_sha256=(Get-FileHash $exe -Algorithm SHA256).Hash; source_sha256=(Get-FileHash native/windows/wfp_trial.cpp -Algorithm SHA256).Hash; os_build=[Environment]::OSVersion.Version.ToString(); wfp_imports=$actual; native_enforcement='NOT RUN'} | ConvertTo-Json | Set-Content "$out/evidence/manifest.json"
+      - name: Read-only enumeration and local condition construction
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $out = Join-Path $env:RUNNER_TEMP 'sentinel-wfp-readonly'
+          $exe = "$out/build/Release/nyx-sentinel-wfp-readonly.exe"
+          $manifest = Get-Content "$out/evidence/manifest.json" -Raw | ConvertFrom-Json
+          if ($manifest.commit -ne $env:GITHUB_SHA -or $manifest.exe_sha256 -ne (Get-FileHash $exe -Algorithm SHA256).Hash) { throw 'Evidence identity mismatch' }
+          & $exe 2>&1 | Tee-Object "$out/evidence/read-only.txt"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Select-String -Quiet -SimpleMatch 'WFP_READ_ONLY_PASS layers=4 construction=8 refused=6 native_classification=NOT_RUN mutation=NONE' "$out/evidence/read-only.txt")) { throw 'Read-only proof missing' }
+      - name: Retain evidence only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-server-readonly-evidence
+          path: ${{ runner.temp }}/sentinel-wfp-readonly/evidence/
+          if-no-files-found: warn
+          retention-days: 7
