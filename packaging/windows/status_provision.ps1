@@ -9,10 +9,12 @@ param(
     [Parameter(Mandatory)][string]$PlanFile,
     [Parameter(Mandatory)][string]$ApprovedDigest,
     [Parameter(Mandatory)][string]$ClientSid,
-    [Parameter(Mandatory)][string]$Approval
+    [Parameter(Mandatory)][string]$Approval,
+    [switch]$RemoveStopped
 )
 $ErrorActionPreference = 'Stop'
-if (-not $IsWindows -or $Approval -cne 'PROVISION INACTIVE STATUS ONLY' -or
+$requiredApproval = if ($RemoveStopped) { 'REMOVE STOPPED STATUS ONLY' } else { 'PROVISION INACTIVE STATUS ONLY' }
+if (-not $IsWindows -or $Approval -cne $requiredApproval -or
     $ReceiptSha256 -cnotmatch '^[a-f0-9]{64}$' -or $ApprovedDigest -cnotmatch '^[a-f0-9]{64}$' -or
     $SourceCommit -cnotmatch '^[a-f0-9]{40}$' -or $ClientSid -cnotmatch '^S-1-(5-21|12-1)(-[0-9]{1,10}){4}$') {
     throw 'Explicit status-only provisioning approval required'
@@ -58,6 +60,10 @@ function Lock-StatusItem($item) {
     }
     $acl.SetSecurityDescriptorSddlForm($sddl)
     Set-Acl -LiteralPath $item.FullName -AclObject $acl
+    Confirm-StatusItem $item
+}
+function Confirm-StatusItem($item) {
+    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Reparse object refused' }
     $actual = Get-Acl -LiteralPath $item.FullName
     $rules = @($actual.GetAccessRules($true,$true,[Security.Principal.SecurityIdentifier]))
     if ($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or
@@ -95,8 +101,8 @@ function Confirm-StatusInventory($actual,$expected) {
 }
 # Check all supplied inputs before creating a directory or SCM entry.
 $null = Assert-PlainPath $parent
-if ((Test-Path -LiteralPath $stage) -or (Get-StatusService) -or
-    (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Existing status installation refused' }
+if (-not $RemoveStopped -and ((Test-Path -LiteralPath $stage) -or (Get-StatusService) -or
+    (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name"))) { throw 'Existing status installation refused' }
 $source = Assert-PlainPath $ServiceBundle
 if (-not $source.PSIsContainer -or $source.Name -cne 'NyxSentinelStatus') { throw 'Exact status bundle required' }
 $receiptBytes = Read-BoundedFile $BuildReceipt (4MB)
@@ -109,6 +115,42 @@ if ($receipt.mode -cne 'STATUS_ONLY' -or $receipt.source_commit -cne $SourceComm
 $planBytes = Read-BoundedFile $PlanFile (32MB)
 $inventory = Get-StatusInventory $source.FullName
 Confirm-StatusInventory $inventory $receipt.files
+if ($RemoveStopped) {
+    # Explicit removal of only the exact, stopped, independently pinned installation.
+    # No automatic stop, recovery, firewall operation or arbitrary path deletion.
+    $exe = Join-Path $stage 'NyxSentinelStatus.exe'
+    $binaryPath = '"' + $exe + '" --scm ' + $name + ' ' + $ClientSid + ' ' + $ApprovedDigest
+    $cfg = Get-StatusService
+    if (-not $cfg -or $cfg.StartName -ne 'LocalSystem' -or $cfg.StartMode -ne 'Manual' -or
+        $cfg.ServiceType -ne 'Own Process' -or $cfg.PathName -cne $binaryPath -or
+        $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0) { throw 'Exact stopped status service required for removal' }
+    $base = Assert-PlainPath $stage
+    Confirm-StatusItem $base
+    $installed = Get-StatusInventory $stage
+    $planHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($planBytes)).ToLowerInvariant()
+    if (-not $installed.ContainsKey('approved-plan.json') -or $installed['approved-plan.json'] -cne $planHash) {
+        throw 'Exact approved plan required for removal'
+    }
+    $null = $installed.Remove('approved-plan.json')
+    Confirm-StatusInventory $installed $receipt.files
+    # Inventory traversal above refused all reparse objects before recursive enumeration.
+    foreach ($item in (Get-ChildItem -LiteralPath $stage -Force -Recurse)) { Confirm-StatusItem $item }
+    $cfg = Get-StatusService
+    if (-not $cfg -or $cfg.PathName -cne $binaryPath -or $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0) {
+        throw 'Status service changed before removal'
+    }
+    & sc.exe delete $name | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Status service deletion refused' }
+    $end = [DateTime]::UtcNow.AddSeconds(10)
+    while ((Get-StatusService) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) {
+        if ([DateTime]::UtcNow -ge $end) { throw 'Status service deletion unconfirmed; payload retained' }
+        Start-Sleep -Milliseconds 100
+    }
+    Remove-Item -LiteralPath $stage -Recurse -Force
+    if (Test-Path -LiteralPath $stage) { throw 'Status payload removal unconfirmed' }
+    Write-Output 'REMOVED STOPPED STATUS ONLY; firewall NOT RUN'
+    return
+}
 try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     $created = $true

@@ -257,6 +257,19 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn('status_provision.ps1', smoke)
         self.assertNotIn('status_provision.ps1', build.RECIPE)
 
+    def test_explicit_production_removal_requires_stopped_exact_identity(self):
+        script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
+        smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
+        removal = script.split('if ($RemoveStopped) {\n', 1)[1].split('\ntry {', 1)[0]
+        self.assertIn('REMOVE STOPPED STATUS ONLY', script)
+        self.assertIn('Exact stopped status service required for removal', removal)
+        self.assertIn('Exact approved plan required for removal', removal)
+        self.assertLess(removal.index('Confirm-StatusInventory $installed'), removal.index('sc.exe delete'))
+        self.assertLess(removal.index('Status service deletion unconfirmed'), removal.index('Remove-Item'))
+        self.assertNotIn('sc.exe stop', removal)
+        self.assertIn('Wrong removal identity negative refused', smoke)
+        self.assertIn('Production removal unconfirmed', smoke)
+
     def test_isolated_staged_country_import_and_planner(self):
         stage = build.stage(ROOT, self.root / 'stage')
         # Import only the staged source, not a checkout or ambient installation.

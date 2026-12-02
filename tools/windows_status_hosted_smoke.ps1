@@ -252,6 +252,25 @@ try {
     if ($cfg.State -ne 'Stopped' -or $cfg.ExitCode -ne 0 -or $cfg.ServiceSpecificExitCode -ne 0 -or -not $serviceProcess.WaitForExit(5000)) { throw 'Recovery completion refused' }
     if ([SentinelScmPipeProbe]::WaitNamedPipe($pipe,50) -or [Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 2) { throw 'Recovery pipe cleanup unconfirmed' }
     if ((Inventory $stage) -ne $provisioned) { throw 'Recovery payload changed' }
+    if ($ProductionIdentity) {
+        $phase = 'production_remove'
+        $removePlan = "$Scratch-remove-plan.json"
+        if (Test-Path -LiteralPath $removePlan) { throw 'Removal input collision' }
+        [IO.File]::WriteAllBytes($removePlan,$approvedBytes)
+        try {
+            $refused = $false
+            try {
+                & $provision -RemoveStopped -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $otherDigest -ClientSid $sid -Approval 'REMOVE STOPPED STATUS ONLY'
+            } catch { $refused = $_.Exception.Message -eq 'Exact stopped status service required for removal' }
+            if (-not $refused -or -not (FixtureService) -or (Inventory $stage) -ne $provisioned) { throw 'Wrong removal identity negative refused' }
+            & $provision -RemoveStopped -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE STOPPED STATUS ONLY'
+            if ((FixtureService) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Production removal unconfirmed' }
+            $serviceRegistered = $false
+            $stageCreated = $false
+            $serverCategory = 'PASS'
+            Write-Output 'Explicit production removal: wrong identity refused without mutation; exact stopped service and payload deletion PASS'
+        } finally { Remove-Item -LiteralPath $removePlan -Force }
+    }
     $passed = $true
 } finally {
     # Remove only the uniquely named fixture; never remove a running payload.
