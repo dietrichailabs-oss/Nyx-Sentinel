@@ -26,15 +26,24 @@ def status_fields(state, code=0):
             code, int(pending), 10000 if pending else 0)
 
 
-def run_status_service(name, worker):
+def valid_service_name(name, *, production=False):
+    if type(name) is not str or type(production) is not bool:
+        return False
+    if production:
+        return name == 'NyxSentinelStatus'
+    return re.fullmatch(r'NyxSentinelStatusFixture_[0-9a-f]{32}', name) is not None
+
+
+def run_status_service(name, prepare, *, production=False):
     """Dispatch an explicitly named own-process service; STOP signals the worker.
 
+    Prepare admits the protected plan before RUNNING and returns the worker.
     The worker returns a bounded result category only after closing its native
     resources. A nonzero result or failed status publication is never success.
     """
-    if sys.platform != 'win32' or type(name) is not str or not re.fullmatch(
-            r'NyxSentinelStatusFixture_[0-9a-f]{32}', name) or not callable(worker):
-        raise ValueError('explicit native status fixture required')
+    if (sys.platform != 'win32' or type(production) is not bool or
+            not valid_service_name(name, production=production) or not callable(prepare)):
+        raise ValueError('explicit native status service required')
     advapi = C.WinDLL('advapi32', use_last_error=True)
     main_type = C.WINFUNCTYPE(None, W.DWORD, C.POINTER(W.LPWSTR))
     handler_type = C.WINFUNCTYPE(W.DWORD, W.DWORD, W.DWORD, C.c_void_p, C.c_void_p)
@@ -100,6 +109,16 @@ def run_status_service(name, worker):
                 report(START_PENDING)
                 if argc != 1 or not argv or argv[0].casefold() != name.casefold():
                     raise ValueError('unexpected SCM arguments')
+            # The protected plan must be admitted before reporting RUNNING.
+            # No client pipe is opened by prepare().
+            try:
+                worker = prepare()
+                if not callable(worker):
+                    raise ValueError('invalid status worker')
+            except Exception:
+                result = 11
+                return
+            with lock:
                 report(RUNNING)
             code = worker(stop)
             if type(code) is not int or not 0 <= code <= 255:

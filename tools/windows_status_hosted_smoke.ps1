@@ -147,6 +147,28 @@ try {
         if ([SentinelScmPipeProbe]::WaitNamedPipe($pipe,50) -or [Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 2) { throw 'Refused plan opened status pipe' }
     } finally { Lock-FixtureItem (Get-Item -LiteralPath $planFile) }
     if ((Inventory $stage) -ne $provisioned) { throw 'Fixture plan changed' }
+    $phase = 'digest_negative'
+    # Keep the protected ACL intact but substitute a different valid plan.
+    # An independently pinned digest must refuse before any pipe is opened.
+    $approvedBytes = [IO.File]::ReadAllBytes($planFile)
+    try {
+        $otherDigest = & python -I -c "import sys; sys.path.insert(0,sys.argv[1]); from pathlib import Path; from ipaddress import ip_network; from nyx_sentinel import enforcement,ranges; from nyx_sentinel.lab_control import encode_plan; n=ip_network('9.9.9.0/24'); p=enforcement.build_plan([ranges.RangeRecord(int(n.network_address),int(n.broadcast_address),4)],essential=('1.1.1.1/32',),lease_seconds=5); Path(sys.argv[2]).write_bytes(encode_plan(p)); print(p.digest)" "$PSScriptRoot/.." $planFile
+        if ($LASTEXITCODE -ne 0 -or $otherDigest -cnotmatch '^[a-f0-9]{64}$' -or $otherDigest -ceq $digest) { throw 'Alternate valid plan not generated' }
+        Lock-FixtureItem (Get-Item -LiteralPath $planFile)
+        & sc.exe start $name | Out-Null
+        $end = [DateTime]::UtcNow.AddSeconds(15)
+        do {
+            $cfg = FixtureService
+            if ($cfg.State -eq 'Stopped' -and $cfg.ServiceSpecificExitCode -eq 11) { break }
+            Start-Sleep -Milliseconds 100
+        } while ([DateTime]::UtcNow -lt $end)
+        if ($cfg.State -ne 'Stopped' -or $cfg.ExitCode -ne 1066 -or $cfg.ServiceSpecificExitCode -ne 11) { throw 'Protected plan digest negative refused' }
+        if ([SentinelScmPipeProbe]::WaitNamedPipe($pipe,50) -or [Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 2) { throw 'Wrong digest opened status pipe' }
+    } finally {
+        [IO.File]::WriteAllBytes($planFile,$approvedBytes)
+        Lock-FixtureItem (Get-Item -LiteralPath $planFile)
+    }
+    if ((Inventory $stage) -ne $provisioned) { throw 'Restored plan changed' }
     $phase = 'manual_recovery'
     # Only the administrator explicitly restarts after restoring the approved ACL.
     & sc.exe start $name | Out-Null
@@ -214,5 +236,5 @@ try {
         Write-Output "Hosted status fixture diagnostic: phase=$phase; exception_type=$serverCategory"
     }
 }
-[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $provisioned);approved_plan_custody='PASS';unauthorized_plan_acl_refusal='PASS';server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=3;idle_beyond_30_seconds='PASS';manual_recovery='PASS';idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
-Write-Output 'Hosted SCM SYSTEM status-only fixture: protected approved plan and unauthorized ACL refusal, idle beyond 30 seconds, three restricted GUI exchanges including manual recovery, SCM idle stop and service deletion PASS; payload removed; firewall NOT RUN'
+[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $provisioned);approved_plan_custody='PASS';unauthorized_plan_acl_refusal='PASS';wrong_approved_digest_refusal='PASS';server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=3;idle_beyond_30_seconds='PASS';manual_recovery='PASS';idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
+Write-Output 'Hosted SCM SYSTEM status-only fixture: protected approved plan, unauthorized ACL and wrong approved digest refusal, idle beyond 30 seconds, three restricted GUI exchanges including manual recovery, SCM idle stop and service deletion PASS; payload removed; firewall NOT RUN'
