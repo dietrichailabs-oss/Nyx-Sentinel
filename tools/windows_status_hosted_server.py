@@ -2,19 +2,16 @@
 import sys
 import ctypes as C
 from ctypes import wintypes as W
-from ipaddress import ip_network
+from pathlib import Path
 
-from nyx_sentinel import enforcement, ranges, windows_review, winpipe, windows_scm
+from nyx_sentinel import windows_plan_custody, windows_review, winpipe, windows_scm
 
 
-def run_fixture(sid, stop):
+def run_fixture(sid, digest, stop):
     """Two genuine status sessions, then wait for SCM STOP on a fresh listener."""
     phase = 'plan'
     try:
-        network = ip_network('8.8.8.0/24')
-        plan = enforcement.build_plan(
-            [ranges.RangeRecord(int(network.network_address), int(network.broadcast_address), 4)],
-            essential=('1.1.1.1/32',), lease_seconds=5)
+        plan = windows_plan_custody.load_protected_plan(Path(sys.executable).parent, digest)
         phase = 'exchange'
         result = windows_review.serve_status_sessions(plan, client_sid=sid, max_sessions=2,
                                                        stop_event=stop, accept_timeout=30,
@@ -48,13 +45,13 @@ def run_fixture(sid, stop):
 
 
 def main():
-    if sys.platform != 'win32' or not getattr(sys, 'frozen', False) or len(sys.argv) != 4 or sys.argv[1] != '--scm':
+    if sys.platform != 'win32' or not getattr(sys, 'frozen', False) or len(sys.argv) != 5 or sys.argv[1] != '--scm':
         return 2
     try:
         if winpipe._Api().process_sid() != winpipe.SYSTEM_SID:
             return 10
         sid = winpipe.account_sid(sys.argv[3])
-        return windows_scm.run_status_service(sys.argv[2], lambda stop: run_fixture(sid, stop))
+        return windows_scm.run_status_service(sys.argv[2], lambda stop: run_fixture(sid, sys.argv[4], stop))
     except Exception:
         return 16
 
