@@ -83,6 +83,72 @@ def verify_untrusted_status_pipe():
         api.check(api.CloseHandle(handle))
 
 
+def verify_pipe_open_attribute_requirement(sid):
+    """Hosted-only native A/B: same request, one read-attribute ACL bit differs."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    from nyx_sentinel import winpipe
+    if (os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
+            or os.environ.get('GITHUB_REPOSITORY') != 'dietrichailabs-oss/Nyx-Sentinel'
+            or os.environ.get('GITHUB_REF') != 'refs/heads/engineering/m0.17-native-ci'
+            or os.environ.get('GITHUB_EVENT_NAME') != 'push' or elevated()):
+        raise RuntimeError('hosted restricted fixture required')
+    api = winpipe._Api()
+    if api.process_sid() != sid or winpipe.account_sid(sid) != sid:
+        raise RuntimeError('fixture account mismatch')
+    old_access = winpipe.CLIENT_ACCESS & ~0x80
+    if winpipe.CLIENT_ACCESS ^ old_access != 0x80:
+        raise RuntimeError('unexpected attribute comparison')
+    advapi = c.WinDLL('advapi32', use_last_error=True)
+    get_dacl = advapi.GetSecurityDescriptorDacl
+    get_dacl.argtypes = [c.c_void_p, c.POINTER(w.BOOL), c.POINTER(c.c_void_p), c.POINTER(w.BOOL)]
+    get_dacl.restype = w.BOOL
+    set_security = advapi.SetSecurityInfo
+    set_security.argtypes = [w.HANDLE, w.DWORD, w.DWORD, c.c_void_p, c.c_void_p, c.c_void_p, c.c_void_p]
+    set_security.restype = w.DWORD
+    for mask, should_open in ((old_access, False), (winpipe.CLIENT_ACCESS, True)):
+        # Self-owned test endpoint, never a trusted SYSTEM service. Fixed local
+        # first instance, no data transfer, no change to any ambient endpoint.
+        initial = f'O:{sid}D:P(A;;0x1f01ff;;;SY)(A;;0x1f01ff;;;{sid})'
+        sd = c.c_void_p()
+        api.check(api.ConvertStringSecurityDescriptorToSecurityDescriptorW(initial, 1, c.byref(sd), None))
+        try:
+            sa = winpipe._SecurityAttributes(c.sizeof(winpipe._SecurityAttributes), sd, False)
+            server = api.checked_handle(api.CreateNamedPipeW(winpipe.PIPE_NAME, 0x80003, 0x9, 1,
+                                                            8192, 8192, 0, c.byref(sa)))
+        finally:
+            api.LocalFree(sd)
+        try:
+            # Narrow the ACL on our exact newly created test handle. The
+            # already-open server handle retains its original access.
+            sd = c.c_void_p()
+            target = f'D:P(A;;0x1f01ff;;;SY)(A;;0x{mask:x};;;{sid})'
+            api.check(api.ConvertStringSecurityDescriptorToSecurityDescriptorW(target, 1, c.byref(sd), None))
+            try:
+                present, defaulted, acl = w.BOOL(), w.BOOL(), c.c_void_p()
+                api.check(get_dacl(sd, c.byref(present), c.byref(acl), c.byref(defaulted)))
+                if not present.value or not acl.value:
+                    raise RuntimeError('missing fixture ACL')
+                error = set_security(server, 6, 0x80000004, None, None, acl, None)
+                if error:
+                    raise c.WinError(error)
+            finally:
+                api.LocalFree(sd)
+            # Hold the CreateFile request constant across both cases. This
+            # measures the Win32 implicit attribute access, not an ACL fallback.
+            client = api.CreateFileW(winpipe.PIPE_NAME, old_access, 0, None, 3, 0x110000, None)
+            if client in (None, 0, winpipe.INVALID_HANDLE):
+                code = c.get_last_error()
+                if should_open or code != 5:
+                    raise RuntimeError('attribute comparison unexpected refusal')
+            else:
+                api.check(api.CloseHandle(client))
+                if not should_open:
+                    raise RuntimeError('attribute comparison unexpected admission')
+        finally:
+            api.check(api.CloseHandle(server))
+
+
 def verify_authenticated_status(dashboard, sid, stage):
     """Hosted-only positive fixture; the real GUI sends one authenticated status."""
     import ctypes as c
@@ -200,6 +266,8 @@ def offline_smoke(*, native_status=False):
                     raise RuntimeError('unexpected wrong-account result')
                 phase = 'status_spoof_pipe'
                 verify_untrusted_status_pipe()
+                phase = 'status_attribute_requirement'
+                verify_pipe_open_attribute_requirement(actual_sid)
             phase = 'dashboard_exit'
             dashboard.exit()
         except BaseException:
@@ -223,6 +291,7 @@ def offline_smoke(*, native_status=False):
                        'status_default':'DISABLED',
                        'status_wrong_account':'NOT RUN' if native_status else 'REFUSED',
                        'status_untrusted_pipe':'NOT RUN' if native_status else 'REFUSED',
+                       'status_attribute_requirement':'NOT RUN' if native_status else 'PASS',
                        'status_authenticated_exchange':'PASS' if native_status else 'NOT RUN'}, stream)
         return 0
     except Exception as exc:

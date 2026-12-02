@@ -16,9 +16,12 @@ from .review_wire import AdmissionError, MAX_MESSAGE
 
 PIPE_NAME = r'\\.\pipe\DietrichAI.NyxSentinel.Review.v1'
 SYSTEM_SID = 'S-1-5-18'
-# READ_CONTROL | SYNCHRONIZE | FILE_WRITE_ATTRIBUTES | READ_DATA | WRITE_DATA.
-# In particular do not grant FILE_APPEND_DATA / FILE_CREATE_PIPE_INSTANCE (4).
-CLIENT_ACCESS = 0x120103
+# READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
+# | READ_DATA | WRITE_DATA. Win32 CreateFileW can request READ_ATTRIBUTES
+# implicitly even with individual access rights. Keep the exact account ACL;
+# never grant FILE_APPEND_DATA / FILE_CREATE_PIPE_INSTANCE (4), generic write,
+# extended-attribute writes, WRITE_DAC or WRITE_OWNER.
+CLIENT_ACCESS = 0x120183
 SYSTEM_ACCESS = 0x1F01FF
 MAX_IO = MAX_MESSAGE + 4
 INVALID_HANDLE = C.c_void_p(-1).value

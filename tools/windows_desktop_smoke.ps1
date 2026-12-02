@@ -78,7 +78,7 @@ try {
     if (Test-Path -LiteralPath $report -PathType Leaf) {
         $diagnostic=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
         if ($diagnostic.status -eq 'FAIL') {
-            $safePhases=@('token_and_frozen','imports','tk_root','dashboard','status_transport','status_spoof_pipe','status_authenticated_exchange','status_auth_plan','status_auth_wait','status_auth_button','status_auth_response','dashboard_exit','country_planner','report')
+            $safePhases=@('token_and_frozen','imports','tk_root','dashboard','status_transport','status_spoof_pipe','status_attribute_requirement','status_authenticated_exchange','status_auth_plan','status_auth_wait','status_auth_button','status_auth_response','dashboard_exit','country_planner','report')
             $safeTypes=@('OSError','RuntimeError','ValueError','KeyError','AttributeError','TclError','FileNotFoundError','PermissionError','ImportError','ModuleNotFoundError','TypeError','AssertionError','AdmissionError','Empty','TimeoutError','PipeOpenPermissionError','PipeAclPermissionError','PipeModePermissionError','PipeReadPermissionError','PipeWritePermissionError')
             if ($diagnostic.phase -in $safePhases -and $diagnostic.exception_type -in $safeTypes) {
                 [ordered]@{ status='FAIL'; phase=$diagnostic.phase; exception_type=$diagnostic.exception_type; firewall='NOT RUN' } | ConvertTo-Json | Set-Content -LiteralPath $Evidence
@@ -90,14 +90,14 @@ try {
     $result=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
     if ($result.status -ne 'PASS' -or $result.token_elevated -ne $false -or $result.frozen -ne $true -or $result.firewall -ne 'NOT RUN' -or $result.status_default -ne 'DISABLED') { throw 'Unexpected smoke report' }
     if ($NativeStatus) {
-        if ($result.status_authenticated_exchange -ne 'PASS' -or $result.status_wrong_account -ne 'NOT RUN' -or $result.status_untrusted_pipe -ne 'NOT RUN') { throw 'Unexpected positive status receipt' }
+        if ($result.status_authenticated_exchange -ne 'PASS' -or $result.status_attribute_requirement -ne 'NOT RUN' -or $result.status_wrong_account -ne 'NOT RUN' -or $result.status_untrusted_pipe -ne 'NOT RUN') { throw 'Unexpected positive status receipt' }
     } else {
-        if ($result.status_authenticated_exchange -ne 'NOT RUN' -or $result.status_wrong_account -ne 'REFUSED' -or $result.status_untrusted_pipe -ne 'REFUSED') { throw 'Unexpected negative status receipt' }
+        if ($result.status_authenticated_exchange -ne 'NOT RUN' -or $result.status_wrong_account -ne 'REFUSED' -or $result.status_untrusted_pipe -ne 'REFUSED' -or $result.status_attribute_requirement -ne 'PASS') { throw 'Unexpected negative status receipt' }
     }
     $result | Add-Member -NotePropertyName source_commit -NotePropertyValue $env:GITHUB_SHA
     $result | Add-Member -NotePropertyName exe_sha256 -NotePropertyValue (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
     $result | ConvertTo-Json | Set-Content -LiteralPath $Evidence
-    if ($NativeStatus) { Write-Output 'Frozen restricted-token authenticated status exchange PASS; firewall NOT RUN' } else { Write-Output 'Frozen restricted-token desktop widget/import/plan smoke PASS; untrusted local pipe REFUSED; firewall NOT RUN' }
+    if ($NativeStatus) { Write-Output 'Frozen restricted-token authenticated status exchange PASS; firewall NOT RUN' } else { Write-Output 'Frozen restricted-token desktop widget/import/plan smoke PASS; untrusted local pipe REFUSED; attribute access A/B PASS; firewall NOT RUN' }
 } finally {
     $env:LOCALAPPDATA=$oldLocal
     $env:NYX_SENTINEL_SMOKE_REPORT=$oldReport

@@ -27,14 +27,16 @@ class PolicyTests(unittest.TestCase):
                 winpipe.account_sid(value)
 
     def test_no_instance_right(self):
-        self.assertEqual(winpipe.CLIENT_ACCESS & (4 | 0x40000000 | 0x40000 | 0x80000), 0)
-        self.assertEqual(winpipe.pipe_sddl(SID), f'O:SYG:SYD:P(A;;0x1f01ff;;;SY)(A;;0x120103;;;{SID})')
+        self.assertEqual(winpipe.CLIENT_ACCESS, 0x120103 | 0x80)
+        self.assertEqual(winpipe.CLIENT_ACCESS & (4 | 0x10 | 0x40000000 | 0x40000 | 0x80000), 0)
+        self.assertEqual(winpipe.pipe_sddl(SID), f'O:SYG:SYD:P(A;;0x1f01ff;;;SY)(A;;0x120183;;;{SID})')
 
     def test_acl_exact(self):
         winpipe.verify_pipe_acl(winpipe.SYSTEM_SID, True, ACL, SID)
         for owner, protected, aces in ((SID, True, ACL), (winpipe.SYSTEM_SID, False, ACL),
               (winpipe.SYSTEM_SID, True, ACL + [(0,0,1,OTHER)]),
               (winpipe.SYSTEM_SID, True, [ACL[0], (0,0,winpipe.CLIENT_ACCESS|4,SID)]),
+              (winpipe.SYSTEM_SID, True, [ACL[0], (0,0,winpipe.CLIENT_ACCESS & ~0x80,SID)]),
               (winpipe.SYSTEM_SID, True, [ACL[0], (0,0,winpipe.CLIENT_ACCESS,OTHER)]),
               (winpipe.SYSTEM_SID, True, [ACL[0], (0,16,winpipe.CLIENT_ACCESS,SID)]),
               (winpipe.SYSTEM_SID, True, [])):
