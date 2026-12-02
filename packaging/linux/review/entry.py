@@ -10,7 +10,7 @@ import sys
 # This script is executed with system Python -I -B -S. The package tree must be
 # root-owned and non-writable by clients. Check it before adding to sys.path.
 MODULES = ('__init__', 'enforcement', 'lab_control', 'policy', 'ranges',
-           'review_broker', 'review_service', 'service_admission')
+           'review_broker', 'review_service', 'service_admission', 'review_wire')
 
 
 def trusted_payload(root):
