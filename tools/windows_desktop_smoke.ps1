@@ -154,8 +154,17 @@ try {
         & $InventoryPython -I -c "import runpy,sys; from pathlib import Path; m=runpy.run_path(sys.argv[1]); expected=m['inventory'](Path(sys.argv[2])); actual=m['inventory'](Path(sys.argv[3])); extra=set(actual)-set(expected); allowed={'unins000.exe','unins000.dat','unins000.msg'}; sys.exit(0 if {'unins000.exe','unins000.dat'}<=extra<=allowed and all(actual.get(k)==v for k,v in expected.items()) else 2)" "$PSScriptRoot/../packaging/windows/build_preview.py" $bundleRoot $installRoot
         if ($LASTEXITCODE) { throw 'Installed payload does not match built bundle' }
         $exePath=Join-Path $installRoot 'NyxSentinelPreview.exe'
+        # The frozen smoke refuses any nonempty LOCALAPPDATA before imports.
+        # Keep installed payload and installer state outside the fresh child workspace.
+        $desktopScratch=Join-Path $scratchPath 'desktop-runtime'
+        New-Item -ItemType Directory -Path $desktopScratch | Out-Null
+        $report=Join-Path $desktopScratch 'desktop-smoke.json'
+        $env:LOCALAPPDATA=$desktopScratch
+        $env:NYX_SENTINEL_SMOKE_REPORT=$report
+    } else {
+        $desktopScratch=$scratchPath
     }
-    $code=[SentinelRestrictedSmoke]::Run($exePath,$scratchPath,$NativeStatus.IsPresent)
+    $code=[SentinelRestrictedSmoke]::Run($exePath,$desktopScratch,$NativeStatus.IsPresent)
     if (Test-Path -LiteralPath $report -PathType Leaf) {
         $diagnostic=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
         if ($diagnostic.status -eq 'FAIL') {
@@ -183,6 +192,8 @@ try {
 } finally {
     try {
         if ($installMode -and $installAttempted) {
+            $env:LOCALAPPDATA=$scratchPath
+            $env:NYX_SENTINEL_SMOKE_REPORT=Join-Path $scratchPath 'desktop-smoke.json'
             $uninstall=Join-Path $installRoot 'unins000.exe'
             if (Test-Path -LiteralPath $uninstall -PathType Leaf) {
                 if (((Get-Item -LiteralPath $installRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) -or ((Get-Item -LiteralPath $uninstall).Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Unexpected uninstaller reparse point' }

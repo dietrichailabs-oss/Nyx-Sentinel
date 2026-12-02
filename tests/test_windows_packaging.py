@@ -158,6 +158,30 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn("release='BLOCKED'", script)
         self.assertIn("firewall='NOT RUN'", script)
 
+    def test_installed_smoke_uses_separate_empty_child_workspace(self):
+        script = (ROOT / 'tools/windows_desktop_smoke.ps1').read_text()
+        install = script.index("$installRoot=Join-Path $scratchPath 'installed'")
+        child = script.index("$desktopScratch=Join-Path $scratchPath 'desktop-runtime'")
+        create = script.index('New-Item -ItemType Directory -Path $desktopScratch')
+        report = script.index("$report=Join-Path $desktopScratch 'desktop-smoke.json'")
+        env = script.index('$env:LOCALAPPDATA=$desktopScratch')
+        launch = script.index('::Run($exePath,$desktopScratch,$NativeStatus.IsPresent)')
+        self.assertEqual(sorted([install, child, create, report, env, launch]),
+                         [install, child, create, report, env, launch])
+        self.assertIn("$env:NYX_SENTINEL_SMOKE_REPORT=$report", script[report:launch])
+        self.assertIn('$env:LOCALAPPDATA=$scratchPath', script[launch:])
+
+    def test_frozen_smoke_refuses_populated_workspace_without_importing_gui(self):
+        (self.root / 'installed').mkdir()
+        report = self.root / 'desktop-smoke.json'
+        with patch.dict(entry.os.environ, {
+            'RUNNER_ENVIRONMENT': 'github-hosted',
+            'LOCALAPPDATA': str(self.root),
+            'NYX_SENTINEL_SMOKE_REPORT': str(report),
+        }), patch.object(entry, 'elevated', return_value=False), patch.object(entry.sys, 'frozen', True, create=True):
+            self.assertEqual(entry.offline_smoke(), 2)
+        self.assertFalse(report.exists())
+
     def test_spec_declares_windowed_no_elevation(self):
         text = (ROOT / 'packaging/windows/desktop.spec').read_text()
         compile(text, 'desktop.spec', 'exec')
