@@ -11,7 +11,8 @@ from . import winpipe
 from .lab_control import load_approved_plan
 from .review_broker import ReviewGeneration
 from .review_client import ReviewResult, parse_response
-from .service_admission import AdmissionError, MAX_MESSAGE, MAX_REQUESTS_PER_SESSION, _read_exact, read_frame, write_frame
+from .service_admission import (AdmissionError, MAX_MESSAGE, MAX_REQUESTS_PER_SESSION,
+                                _read_exact, read_frame, write_frame, parse_request)
 
 
 def _digest(value):
@@ -20,7 +21,9 @@ def _digest(value):
     return value
 
 
-def _serve_authenticated(stream, generation):
+def _serve_authenticated(stream, generation, *, status_only=False):
+    if type(status_only) is not bool:
+        raise AdmissionError('explicit Windows server mode required')
     # The Windows stream authenticates the SID on EACH successful read. The
     # constant UID is an internal adapter slot, never an OS credential claim.
     token = None
@@ -33,11 +36,13 @@ def _serve_authenticated(stream, generation):
             if not 0 < length <= MAX_MESSAGE:
                 raise AdmissionError('invalid frame length')
             raw = _read_exact(stream, length)
+            if status_only and parse_request(raw) != {'op': 'status'}:
+                raise AdmissionError('status-only endpoint refuses non-status operation')
             if token is None:
                 token = generation.open(0)
             response = generation.handle(token, raw)
             write_frame(stream, response)
-            if response['state'] in ('CANCELLED', 'EXPIRED'):
+            if status_only or response['state'] in ('CANCELLED', 'EXPIRED'):
                 # Avoid unbounded FlushFileBuffers and leave the reply readable
                 # until the client disconnects, sends unexpected data or times out.
                 if stream.recv(1):
@@ -48,11 +53,13 @@ def _serve_authenticated(stream, generation):
             generation.close(token)
 
 
-def serve_once(plan, *, client_sid, accept_timeout=15, session_timeout=2):
+def serve_once(plan, *, client_sid, accept_timeout=15, session_timeout=2, status_only=False):
+    if type(status_only) is not bool:
+        raise AdmissionError('explicit Windows server mode required')
     sid = winpipe.account_sid(client_sid)
     generation = ReviewGeneration(plan, client_uid=0)
     with winpipe.listen(sid, accept_timeout=accept_timeout, session_timeout=session_timeout) as stream:
-        _serve_authenticated(stream, generation)
+        _serve_authenticated(stream, generation, status_only=status_only)
     return generation.state
 
 
@@ -80,11 +87,13 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     sub = p.add_subparsers(dest='command', required=True)
     server = sub.add_parser('serve-once')
+    status_server = sub.add_parser('serve-status-once', help='one authenticated status request; no review or cancel')
     client = sub.add_parser('inspect')
-    for cmd in (server, client):
+    for cmd in (server, status_server, client):
         cmd.add_argument('--client-sid', required=True)
         cmd.add_argument('--digest', required=True)
-    server.add_argument('--plan', required=True, type=Path)
+    for cmd in (server, status_server):
+        cmd.add_argument('--plan', required=True, type=Path)
     client.add_argument('--exercise-review', action='store_true')
     a = p.parse_args(argv)
     try:
@@ -92,11 +101,13 @@ def main(argv=None):
         winpipe.account_sid(a.client_sid)
         if sys.platform != 'win32':
             raise AdmissionError('native Windows host required')
-        if a.command == 'serve-once':
+        if a.command in ('serve-once', 'serve-status-once'):
             # Administrator-provisioned file and independently approved digest.
             # No client-supplied path. Review only; production file ACL checks pending.
             plan = load_approved_plan(a.plan, a.digest)
-            result = {'state': serve_once(plan, client_sid=a.client_sid), 'mode':'OFFLINE_REVIEW_ONLY', 'firewall_active':False}
+            result = {'state': serve_once(plan, client_sid=a.client_sid,
+                                          status_only=a.command == 'serve-status-once'),
+                      'mode':'OFFLINE_REVIEW_ONLY', 'firewall_active':False}
         else:
             result = asdict(inspect(client_sid=a.client_sid, digest=a.digest, exercise_review=a.exercise_review))
         print(json.dumps(result))

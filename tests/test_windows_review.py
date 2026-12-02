@@ -143,13 +143,13 @@ class AdapterTests(unittest.TestCase):
 
 
 class ProtocolTests(unittest.TestCase):
-    def exchange(self, fn, *, expected_errors=()):
+    def exchange(self, fn, *, expected_errors=(), status_only=False):
         gen = ReviewGeneration(make_plan(), client_uid=0)
         a,b = socket.socketpair(); a.settimeout(2); b.settimeout(2)
         errors = []
         def server():
             with b:
-                try: windows_review._serve_authenticated(b,gen)
+                try: windows_review._serve_authenticated(b,gen,status_only=status_only)
                 except Exception as e: errors.append(e)
         t=threading.Thread(target=server); t.start()
         try:
@@ -164,6 +164,50 @@ class ProtocolTests(unittest.TestCase):
         result,state=self.exchange(lambda s,g:windows_review._client_exchange(s,g.digest,False))
         self.assertEqual((result.state,state),('READY_FOR_REVIEW','READY_FOR_REVIEW'))
         self.assertIsNone(result.challenge)
+
+    def test_status_only_real_stream(self):
+        from nyx_sentinel import windows_status
+        @contextmanager
+        def connect(_sid, *, timeout):
+            yield client_stream
+        def client(s,g):
+            nonlocal client_stream
+            client_stream = s
+            with patch.object(winpipe,'connect',side_effect=connect):
+                return windows_status.inspect_status(windows_status.WindowsStatusEndpoint(SID,g.digest))
+        client_stream = None
+        result,state=self.exchange(client,status_only=True)
+        self.assertEqual((result.state,state),('READY_FOR_REVIEW','READY_FOR_REVIEW'))
+        self.assertIsNone(result.challenge)
+
+    def test_status_only_refuses_non_status_before_response(self):
+        for req in ({'op':'cancel'}, {'op':'review','digest':'a'*64,'challenge':'b'*64},
+                    {'op':'activate'}, {'op':'status','extra':True}):
+            def client(s,g):
+                write_frame(s,req)
+                self.assertEqual(s.recv(1),b'')
+            with self.subTest(req=req):
+                _,state=self.exchange(client,status_only=True,expected_errors=(AdmissionError,))
+                self.assertEqual(state,'READY_FOR_REVIEW')
+
+    def test_status_only_refuses_second_request(self):
+        import json
+        def client(s,g):
+            write_frame(s,{'op':'status'})
+            self.assertEqual(json.loads(read_frame(s))['state'],'READY_FOR_REVIEW')
+            s.sendall(b'x')
+            self.assertEqual(s.recv(1),b'')
+        _,state=self.exchange(client,status_only=True,expected_errors=(AdmissionError,))
+        self.assertEqual(state,'READY_FOR_REVIEW')
+
+    def test_status_server_cli_routes_explicit_mode(self):
+        with patch.object(windows_review.sys,'platform','win32'), \
+             patch.object(windows_review,'load_approved_plan',return_value=make_plan()), \
+             patch.object(windows_review,'serve_once',return_value='READY_FOR_REVIEW') as serve, \
+             patch('builtins.print'):
+            self.assertEqual(windows_review.main(['serve-status-once','--client-sid',SID,
+                                                 '--digest','a'*64,'--plan','approved.json']),0)
+            self.assertIs(serve.call_args.kwargs['status_only'],True)
 
     def test_review_cancel(self):
         result,state=self.exchange(lambda s,g:windows_review._client_exchange(s,g.digest,True))
