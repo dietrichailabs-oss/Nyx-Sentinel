@@ -26,6 +26,17 @@ build succeeds; no successful build is claimed by source staging alone.
 On Linux, `python packaging/windows/build_preview.py /tmp/new-stage --stage-only`
 creates source inputs only; it cannot produce a Windows binary.
 
+## Hosted installer lifecycle evidence (engineering only)
+
+The disposable Windows Server 2022 workflow exercises the compiled preview
+installer using a verified non-elevated token on a private desktop and a bounded
+process job. It compares all installed payload hashes with the built bundle,
+allows only generated Inno uninstaller files, runs the installed frozen desktop
+smoke, and verifies per-user uninstall and absence of the install directory and
+registrations. See the separate installer-lifecycle receipt; a compile receipt
+alone is not an install PASS. No installer is distributed.
+This is not SCM installation, signed distribution or physical Windows acceptance.
+
 ## Native acceptance (NOT RUN in M0.14)
 
 On a disposable authorized Windows test machine (not an ambient production
@@ -47,7 +58,7 @@ SHA-256, Authenticode status, and screenshots/logs with synthetic data only.
    `--review-status SID SHA256` (independently supplied account and policy digest;
    no connection until the About & safety inspection button is clicked). A wrong
    SID, unavailable or unauthenticated pipe, or wrong digest must refuse without
-   fallback. The positive SYSTEM-owned service exchange is not yet qualified. Launch and explicitly test elevated
+   fallback. Hosted SYSTEM-owned status exchange is distinct from installed production service qualification. Launch and explicitly test elevated
    invocation only on the isolated host (should refuse before GUI initialization).
    Do not elevate during normal install or use.
 4. Uninstall via Settings/Apps or the registered uninstaller while the app is

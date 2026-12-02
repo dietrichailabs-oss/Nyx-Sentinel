@@ -144,6 +144,20 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertEqual(sections, {'[setup]', '[files]', '[icons]'})
         self.assertIn('bundle\\NyxSentinelPreview\\*', text)
 
+    def test_hosted_installer_lifecycle_is_restricted_and_separately_reported(self):
+        script = (ROOT / 'tools/windows_desktop_smoke.ps1').read_text()
+        workflow = (ROOT / '.github/workflows/windows-desktop-build.yml').read_text()
+        for requirement in ('CreateRestrictedToken', 'GetTokenInformation(limited,20',
+                            'CreateDesktopW', 'AssignProcessToJobObject',
+                            'QueryInformationJobObject', 'KILL_ON_JOB_CLOSE',
+                            '/NORESTART', 'Installed payload does not match built bundle',
+                            'Installer lifecycle cleanup unconfirmed'):
+            self.assertIn(requirement, script)
+        self.assertIn('installer-lifecycle.json', workflow)
+        self.assertIn('installed-desktop-smoke.json', workflow)
+        self.assertIn("release='BLOCKED'", script)
+        self.assertIn("firewall='NOT RUN'", script)
+
     def test_spec_declares_windowed_no_elevation(self):
         text = (ROOT / 'packaging/windows/desktop.spec').read_text()
         compile(text, 'desktop.spec', 'exec')

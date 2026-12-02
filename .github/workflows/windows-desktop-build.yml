@@ -78,7 +78,7 @@ jobs:
           $py = "$root/venv/Scripts/python.exe"
           & $py -I -c "import runpy,sys,json; from pathlib import Path; m=runpy.run_path(sys.argv[1]); expected=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8-sig'))['files']; actual=m['inventory'](Path(sys.argv[2])); sys.exit(0 if expected==actual else 2)" packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      - name: Compile non-distributable preview installer; never execute it
+      - name: Compile and exercise non-distributable per-user preview installer
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -94,7 +94,7 @@ jobs:
           $app = "$stage\bundle\NyxSentinelPreview"
           Copy-Item -LiteralPath "$stage\LICENSE" -Destination "$app\LICENSE"
           Copy-Item -LiteralPath "$stage\INSTALL.md" -Destination "$app\README.txt"
-          # Compile proof only. The distribution build still requires reviewed
+          # Hosted preview lifecycle only. The distribution build still requires reviewed
           # third-party notices, signing, and independent native acceptance.
           Push-Location $stage
           try {
@@ -129,6 +129,8 @@ jobs:
             redistribution = 'BLOCKED'
             release = 'BLOCKED'
           } | ConvertTo-Json | Set-Content "$root\evidence\installer-compile.json"
+          $py = "$root\venv\Scripts\python.exe"
+          & ./tools/windows_desktop_smoke.ps1 -Exe "$app\NyxSentinelPreview.exe" -Scratch "$root/installer-smoke-scratch" -Evidence "$root/evidence/installed-desktop-smoke.json" -Installer $installer.FullName -InventoryPython $py -LifecycleEvidence "$root/evidence/installer-lifecycle.json"
           # No installer or bundle binary is retained in the CI artifact.
           Remove-Item -LiteralPath $installer.FullName -Force
           if (Test-Path -LiteralPath $installer.FullName) { throw 'Installer disposal unconfirmed' }
