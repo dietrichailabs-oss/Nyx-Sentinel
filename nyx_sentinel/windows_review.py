@@ -59,6 +59,8 @@ def _serve_authenticated(stream, generation, *, status_only=False):
 def serve_once(plan, *, client_sid, accept_timeout=15, session_timeout=2, status_only=False, stop_event=None):
     if type(status_only) is not bool:
         raise AdmissionError('explicit Windows server mode required')
+    if accept_timeout is None and (not status_only or not isinstance(stop_event, Event)):
+        raise AdmissionError('indefinite idle requires stoppable status-only mode')
     sid = winpipe.account_sid(client_sid)
     generation = ReviewGeneration(plan, client_uid=0)
     with winpipe.listen(sid, accept_timeout=accept_timeout, session_timeout=session_timeout, stop_event=stop_event) as stream:
@@ -96,6 +98,31 @@ def serve_status_sessions(plan, *, client_sid, max_sessions, stop_event,
             raise AdmissionError('unexpected status service state')
         completed += 1
     return completed, 'LIMIT_REACHED'
+
+
+def serve_status_service(plan, *, client_sid, stop_event, session_timeout=2):
+    """Idle until explicit SCM STOP; each authenticated exchange stays bounded.
+
+    No automatic retry of refused or timed-out client sessions. A fresh
+    review generation is created only after a fully completed exchange.
+    No policy mutation, activation or service installation.
+    """
+    if not isinstance(stop_event, Event):
+        raise AdmissionError('explicit status service stop event required')
+    sid = winpipe.account_sid(client_sid)
+    winpipe._deadline(session_timeout)
+    while not stop_event.is_set():
+        try:
+            state = serve_once(plan, client_sid=sid, accept_timeout=None,
+                               session_timeout=session_timeout, status_only=True,
+                               stop_event=stop_event)
+        except winpipe.PipeStopped:
+            if not stop_event.is_set():
+                raise
+            break
+        if state != 'READY_FOR_REVIEW':
+            raise AdmissionError('unexpected status service state')
+    return 'STOPPED'
 
 
 def _client_exchange(stream, digest, exercise_review):

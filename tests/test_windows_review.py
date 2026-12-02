@@ -295,6 +295,66 @@ class StatusLifecycleTests(unittest.TestCase):
         api.WriteFile.assert_not_called()
 
 
+class PersistentStatusTests(unittest.TestCase):
+    def test_idle_without_stop_refused_before_native_open(self):
+        with patch.object(winpipe, '_Api') as api:
+            with self.assertRaises(AdmissionError):
+                with winpipe.listen(SID, accept_timeout=None):
+                    self.fail('unexpected client')
+            api.assert_not_called()
+
+    def test_idle_requires_status_only(self):
+        with patch.object(winpipe, 'listen') as listen:
+            with self.assertRaises(AdmissionError):
+                windows_review.serve_once(make_plan(), client_sid=SID,
+                    accept_timeout=None, stop_event=threading.Event())
+            listen.assert_not_called()
+
+    def test_persistent_status_stops_after_completed_exchange(self):
+        stop = threading.Event()
+        def stopped(*args, **kwargs):
+            stop.set()
+            raise winpipe.PipeStopped('stopped')
+        with patch.object(windows_review, 'serve_once',
+                           ) as serve:
+            # Use a callable side effect for the second exchange.
+            def sequence(*args, **kwargs):
+                if serve.call_count == 1:
+                    return 'READY_FOR_REVIEW'
+                return stopped()
+            serve.side_effect = sequence
+            self.assertEqual(windows_review.serve_status_service(make_plan(),
+                client_sid=SID, stop_event=stop), 'STOPPED')
+        self.assertEqual(serve.call_count, 2)
+        self.assertTrue(all(c.kwargs['accept_timeout'] is None and
+                            c.kwargs['status_only'] for c in serve.call_args_list))
+
+    def test_persistent_status_never_retries_refused_or_timed_out_client(self):
+        for exc in (AdmissionError('refused'), TimeoutError('client deadline')):
+            with patch.object(windows_review, 'serve_once', side_effect=exc) as serve:
+                with self.assertRaises(type(exc)):
+                    windows_review.serve_status_service(make_plan(), client_sid=SID,
+                        stop_event=threading.Event())
+                serve.assert_called_once()
+
+    def test_persistent_idle_native_handle_closed_on_stop(self):
+        stop = threading.Event()
+        api = Mock()
+        api.process_sid.return_value = winpipe.SYSTEM_SID
+        api.CreateNamedPipeW.return_value = 456
+        api.checked_handle.side_effect = lambda x: x
+        def poll(*args):
+            stop.set()
+            return False
+        api.ConnectNamedPipe.side_effect = poll
+        with patch.object(winpipe, '_Api', return_value=api), \
+             patch.object(C, 'get_last_error', return_value=536, create=True):
+            with self.assertRaises(winpipe.PipeStopped):
+                with winpipe.listen(SID, accept_timeout=None, stop_event=stop):
+                    self.fail('unexpected client')
+        api.CloseHandle.assert_called_once_with(456)
+
+
 class ProtocolTests(unittest.TestCase):
     def exchange(self, fn, *, expected_errors=(), status_only=False):
         gen = ReviewGeneration(make_plan(), client_uid=0)

@@ -274,7 +274,11 @@ def listen(sid, *, accept_timeout=15, session_timeout=2, stop_event=None):
     sid = account_sid(sid)
     _check_stop(stop_event)
     _deadline(session_timeout)
-    _deadline(accept_timeout)
+    if accept_timeout is None:
+        if not isinstance(stop_event, Event):
+            raise AdmissionError('idle listener requires cooperative stop')
+    else:
+        _deadline(accept_timeout)
     api = _Api()
     if api.process_sid() != SYSTEM_SID:
         raise AdmissionError('trusted SYSTEM lab launcher required; no elevation attempted')
@@ -288,17 +292,21 @@ def listen(sid, *, accept_timeout=15, session_timeout=2, stop_event=None):
         api.LocalFree(sd)
     try:
         api.authenticate_pipe(handle, sid)
-        end = _deadline(accept_timeout)
+        end = None if accept_timeout is None else _deadline(accept_timeout)
         while True:
             _check_stop(stop_event)
-            _remaining(end)
+            if end is not None:
+                _remaining(end)
             if not api.ConnectNamedPipe(handle, None):
                 err = C.get_last_error()
                 if err == 535: # ERROR_PIPE_CONNECTED
                     break
                 if err != 536: # ERROR_PIPE_LISTENING
                     raise C.WinError(err)
-            _pause(end)
+            if end is None:
+                stop_event.wait(0.01)
+            else:
+                _pause(end)
         _check_stop(stop_event)
         yield _Stream(api, handle, _deadline(session_timeout), peer_sid=sid, stop_event=stop_event)
     finally:

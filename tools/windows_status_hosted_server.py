@@ -8,25 +8,17 @@ from nyx_sentinel import windows_plan_custody, windows_review, winpipe, windows_
 
 
 def run_fixture(sid, digest, stop):
-    """Two genuine status sessions, then wait for SCM STOP on a fresh listener."""
+    """Serve authenticated status until SCM STOP, using a protected plan."""
     phase = 'plan'
     try:
         plan = windows_plan_custody.load_protected_plan(Path(sys.executable).parent, digest)
         phase = 'exchange'
-        result = windows_review.serve_status_sessions(plan, client_sid=sid, max_sessions=2,
-                                                       stop_event=stop, accept_timeout=30,
-                                                       session_timeout=2)
-        if result != (2, 'LIMIT_REACHED') or stop.is_set():
+        result = windows_review.serve_status_service(plan, client_sid=sid, stop_event=stop)
+        if result != 'STOPPED' or not stop.is_set():
             return 16
         wait_pipe = C.WinDLL('kernel32', use_last_error=True).WaitNamedPipeW
         wait_pipe.argtypes = [W.LPCWSTR, W.DWORD]
         wait_pipe.restype = W.BOOL
-        if wait_pipe(winpipe.PIPE_NAME, 50) or C.get_last_error() != 2:
-            return 16
-        result = windows_review.serve_status_sessions(plan, client_sid=sid, max_sessions=1,
-                                                       stop_event=stop, accept_timeout=30)
-        if result != (0, 'STOPPED') or not stop.is_set():
-            return 16
         if wait_pipe(winpipe.PIPE_NAME, 50) or C.get_last_error() != 2:
             return 16
         return 0

@@ -91,6 +91,17 @@ try {
     } while ([DateTime]::UtcNow -lt $end)
     if ($cfg.State -ne 'Running' -or $cfg.ProcessId -le 0) { throw 'SCM running unconfirmed' }
     $serviceProcess = Get-Process -Id $cfg.ProcessId
+    $phase = 'idle_before_client'
+    # Prove the service is still usable beyond the old 30-second accept limit.
+    $end = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        $available = [SentinelScmPipeProbe]::WaitNamedPipe($pipe,50)
+        if ($available) { break }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $end)
+    if (-not $available) { throw 'Initial idle listener not available' }
+    Start-Sleep -Seconds 32
+    if ((FixtureService).State -ne 'Running' -or -not [SentinelScmPipeProbe]::WaitNamedPipe($pipe,50)) { throw 'Service lost idle availability' }
     $phase = 'restricted_client'
     & "$PSScriptRoot\windows_desktop_smoke.ps1" -Exe $DesktopExe -Scratch $Scratch -Evidence $ClientEvidence -NativeStatus
     & "$PSScriptRoot\windows_desktop_smoke.ps1" -Exe $DesktopExe -Scratch "$Scratch-repeat" -Evidence "$ClientEvidence.repeat.json" -NativeStatus
@@ -136,6 +147,37 @@ try {
         if ([SentinelScmPipeProbe]::WaitNamedPipe($pipe,50) -or [Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 2) { throw 'Refused plan opened status pipe' }
     } finally { Lock-FixtureItem (Get-Item -LiteralPath $planFile) }
     if ((Inventory $stage) -ne $provisioned) { throw 'Fixture plan changed' }
+    $phase = 'manual_recovery'
+    # Only the administrator explicitly restarts after restoring the approved ACL.
+    & sc.exe start $name | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'SCM recovery start refused' }
+    $end = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $cfg = FixtureService
+        if ($cfg.State -eq 'Running' -and [SentinelScmPipeProbe]::WaitNamedPipe($pipe,50)) { break }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $end)
+    if ($cfg.State -ne 'Running' -or $cfg.ProcessId -le 0 -or -not [SentinelScmPipeProbe]::WaitNamedPipe($pipe,50)) { throw 'SCM recovery unavailable' }
+    $serviceProcess = Get-Process -Id $cfg.ProcessId
+    & "$PSScriptRoot\windows_desktop_smoke.ps1" -Exe $DesktopExe -Scratch "$Scratch-recovery" -Evidence "$ClientEvidence.recovery.json" -NativeStatus
+    $end = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $available = [SentinelScmPipeProbe]::WaitNamedPipe($pipe,50)
+        if ($available) { break }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $end)
+    if (-not $available) { throw 'Recovery idle listener unavailable' }
+    & sc.exe stop $name | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'Recovery stop refused' }
+    $end = [DateTime]::UtcNow.AddSeconds(10)
+    do {
+        $cfg = FixtureService
+        if ($cfg.State -eq 'Stopped') { break }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $end)
+    if ($cfg.State -ne 'Stopped' -or $cfg.ExitCode -ne 0 -or $cfg.ServiceSpecificExitCode -ne 0 -or -not $serviceProcess.WaitForExit(5000)) { throw 'Recovery completion refused' }
+    if ([SentinelScmPipeProbe]::WaitNamedPipe($pipe,50) -or [Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 2) { throw 'Recovery pipe cleanup unconfirmed' }
+    if ((Inventory $stage) -ne $provisioned) { throw 'Recovery payload changed' }
     $passed = $true
 } finally {
     # Remove only the uniquely named fixture; never remove a running payload.
@@ -172,5 +214,5 @@ try {
         Write-Output "Hosted status fixture diagnostic: phase=$phase; exception_type=$serverCategory"
     }
 }
-[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $provisioned);approved_plan_custody='PASS';unauthorized_plan_acl_refusal='PASS';server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=2;idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
-Write-Output 'Hosted SCM SYSTEM status-only fixture: protected approved plan and unauthorized ACL refusal, two restricted GUI exchanges, SCM idle stop and service deletion PASS; payload removed; firewall NOT RUN'
+[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $provisioned);approved_plan_custody='PASS';unauthorized_plan_acl_refusal='PASS';server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=3;idle_beyond_30_seconds='PASS';manual_recovery='PASS';idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
+Write-Output 'Hosted SCM SYSTEM status-only fixture: protected approved plan and unauthorized ACL refusal, idle beyond 30 seconds, three restricted GUI exchanges including manual recovery, SCM idle stop and service deletion PASS; payload removed; firewall NOT RUN'
