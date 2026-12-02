@@ -11,6 +11,7 @@ import platform
 import re
 import shutil
 import struct
+import stat
 import subprocess
 import sys
 import tomllib
@@ -24,8 +25,17 @@ ASSETS = ('sentinel_banner.png', 'sentinel_icon.ico', 'sentinel_icon.png')
 RECIPE = ('desktop_entry.py', 'desktop.spec', 'installer.iss', 'INSTALL.md')
 
 
+def plain_stat(path):
+    # Windows directory junctions and other reparse points are not necessarily
+    # symlinks. Never traverse them or hash their targets as package members.
+    info = path.lstat()
+    if path.is_symlink() or getattr(info, 'st_file_attributes', 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        raise ValueError(f'link or reparse point forbidden: {path}')
+    return info
+
+
 def copy_regular(src, dst):
-    if src.is_symlink() or not src.is_file():
+    if not stat.S_ISREG(plain_stat(src).st_mode):
         raise ValueError(f'not a regular file: {src}')
     dst.parent.mkdir(parents=True, exist_ok=True)
     with src.open('rb') as source, dst.open('xb') as target:
@@ -34,14 +44,21 @@ def copy_regular(src, dst):
 
 def inventory(root):
     result = {}
-    for p in sorted(root.rglob('*')):
-        if p.is_symlink():
-            raise ValueError(f'link forbidden: {p}')
-        if p.is_file():
-            result[p.relative_to(root).as_posix()] = digest(p)
-        elif not p.is_dir():
-            raise ValueError(f'unsupported file: {p}')
-    return result
+    if not stat.S_ISDIR(plain_stat(root).st_mode):
+        raise ValueError('inventory root must be a plain directory')
+
+    def visit(directory):
+        for p in sorted(directory.iterdir()):
+            info = plain_stat(p)
+            if stat.S_ISREG(info.st_mode):
+                result[p.relative_to(root).as_posix()] = digest(p)
+            elif stat.S_ISDIR(info.st_mode):
+                visit(p)
+            else:
+                raise ValueError(f'unsupported file: {p}')
+
+    visit(root)
+    return dict(sorted(result.items()))
 
 
 def digest(p):

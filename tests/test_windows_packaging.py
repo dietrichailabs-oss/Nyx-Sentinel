@@ -84,6 +84,38 @@ class WindowsStagingTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     build.inventory(self.root)
 
+    @unittest.skipUnless(sys.platform == 'win32', 'native Windows junction test')
+    def test_native_junction_refused_before_traversal(self):
+        target = self.root / 'outside'
+        target.mkdir()
+        (target / 'external.txt').write_text('not a bundle member')
+        bundle = self.root / 'bundle'
+        bundle.mkdir()
+        junction = bundle / 'redirect'
+        subprocess.run(['cmd.exe', '/d', '/c', 'mklink', '/J', str(junction), str(target)],
+                       check=True, capture_output=True, timeout=15)
+        try:
+            self.assertFalse(junction.is_symlink())
+            with patch.object(build, 'digest') as hash_file:
+                with self.assertRaisesRegex(ValueError, 'reparse point'):
+                    build.inventory(bundle)
+                with self.assertRaisesRegex(ValueError, 'reparse point'):
+                    build.inventory(junction)
+                with self.assertRaisesRegex(ValueError, 'reparse point'):
+                    build.copy_regular(junction, self.root / 'copy')
+                hash_file.assert_not_called()
+        finally:
+            junction.rmdir()
+        self.assertTrue((target / 'external.txt').is_file())
+
+    def test_missing_or_file_inventory_root_refused(self):
+        with self.assertRaises(FileNotFoundError):
+            build.inventory(self.root / 'missing')
+        item = self.root / 'file'
+        item.write_bytes(b'not a directory')
+        with self.assertRaisesRegex(ValueError, 'plain directory'):
+            build.inventory(item)
+
     def test_wrong_platform_refused_before_staging(self):
         with patch.object(build.sys, 'platform', 'linux'):
             with self.assertRaisesRegex(RuntimeError, 'native x64 Windows'):
