@@ -190,6 +190,22 @@ class ProtocolTests(unittest.TestCase):
                 _,state=self.exchange(client,status_only=True,expected_errors=(AdmissionError,))
                 self.assertEqual(state,'READY_FOR_REVIEW')
 
+    def test_status_only_refuses_empty_session(self):
+        def client(s,g):
+            s.shutdown(socket.SHUT_WR)
+            self.assertEqual(s.recv(1), b'')
+        _,state=self.exchange(client,status_only=True,expected_errors=(AdmissionError,))
+        self.assertEqual(state,'READY_FOR_REVIEW')
+
+    def test_status_only_cli_sanitizes_failure(self):
+        import io
+        with patch.object(windows_review.sys,'platform','win32'), \
+             patch.object(windows_review,'load_approved_plan',side_effect=OSError('private fixture path')), \
+             patch.object(windows_review.sys,'stderr',new_callable=io.StringIO) as stderr:
+            self.assertEqual(windows_review.main(['serve-status-once','--client-sid',SID,
+                                                 '--digest','a'*64,'--plan','approved.json']),2)
+            self.assertEqual(stderr.getvalue(),'Windows review STOP: OSError\n')
+
     def test_status_only_refuses_second_request(self):
         import json
         def client(s,g):

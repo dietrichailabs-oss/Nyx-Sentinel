@@ -31,6 +31,8 @@ def _serve_authenticated(stream, generation, *, status_only=False):
         for _ in range(MAX_REQUESTS_PER_SESSION):
             first = stream.recv(1)
             if not first:
+                if status_only:
+                    raise AdmissionError('status-only endpoint requires one complete request')
                 break  # orderly EOF between frames
             length, = struct.unpack('!I', first + _read_exact(stream, 3))
             if not 0 < length <= MAX_MESSAGE:
@@ -113,7 +115,9 @@ def main(argv=None):
         print(json.dumps(result))
         return 0
     except (OSError, ValueError) as exc:
-        print(f'Windows review STOP: {exc}', file=sys.stderr)
+        # Status-only receipts are safe to retain; do not emit paths or native details.
+        detail = type(exc).__name__ if a.command == 'serve-status-once' else str(exc)
+        print(f'Windows review STOP: {detail}', file=sys.stderr)
         return 2
 
 

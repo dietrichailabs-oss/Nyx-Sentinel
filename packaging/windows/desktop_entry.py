@@ -48,8 +48,43 @@ def verify_dashboard_widgets(root, dashboard):
         raise RuntimeError('desktop widget construction failed')
 
 
+def verify_untrusted_status_pipe():
+    """Disposable hosted negative fixture: real local pipe, never SYSTEM or WFP."""
+    import ctypes as c
+    from nyx_sentinel import winpipe, windows_status
+    if (os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
+            or os.environ.get('GITHUB_REPOSITORY') != 'dietrichailabs-oss/Nyx-Sentinel'
+            or os.environ.get('GITHUB_REF') != 'refs/heads/engineering/m0.17-native-ci'
+            or os.environ.get('GITHUB_EVENT_NAME') != 'push' or elevated()):
+        raise RuntimeError('hosted restricted fixture required')
+    api = winpipe._Api()
+    sid = winpipe.account_sid(api.process_sid())
+    # Deliberately wrong owner and overly broad client ACE. Never weaken or
+    # substitute the actual production client ACL check. FIRST_INSTANCE refuses
+    # a collision; this fixture cannot replace an existing service endpoint.
+    sddl = f'O:{sid}D:P(A;;0x1f01ff;;;SY)(A;;0x1f01ff;;;{sid})'
+    sd = c.c_void_p()
+    api.check(api.ConvertStringSecurityDescriptorToSecurityDescriptorW(sddl, 1, c.byref(sd), None))
+    try:
+        sa = winpipe._SecurityAttributes(c.sizeof(winpipe._SecurityAttributes), sd, False)
+        handle = api.checked_handle(api.CreateNamedPipeW(winpipe.PIPE_NAME, 0x80003, 0x9, 1,
+                                                       8192, 8192, 0, c.byref(sa)))
+    finally:
+        api.LocalFree(sd)
+    try:
+        try:
+            windows_status.inspect_status(windows_status.WindowsStatusEndpoint(sid, 'a'*64))
+        except winpipe.AdmissionError as exc:
+            if str(exc) != 'unexpected pipe owner or access policy':
+                raise RuntimeError('wrong native refusal category') from None
+        else:
+            raise RuntimeError('untrusted native pipe admitted')
+    finally:
+        api.check(api.CloseHandle(handle))
+
+
 def offline_smoke():
-    """Hosted frozen import/widget smoke; no live observation, IPC, or network."""
+    """Hosted frozen import/widget smoke; only explicit negative local IPC, no network."""
     import json
     from pathlib import Path
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
@@ -99,6 +134,8 @@ def offline_smoke():
             receipt = dashboard.review_queue.get(timeout=3)
             if receipt != 'Service inspection refused or unavailable: AdmissionError. No approval sent.':
                 raise RuntimeError('unexpected wrong-account result')
+            phase = 'status_spoof_pipe'
+            verify_untrusted_status_pipe()
             phase = 'dashboard_exit'
             dashboard.exit()
         except BaseException:
@@ -120,7 +157,7 @@ def offline_smoke():
                        'widgets':'constructed and destroyed','planner':'PASS',
                        'monitor_poll':'NOT RUN','firewall':'NOT RUN','release':'BLOCKED',
                        'status_default':'DISABLED','status_wrong_account':'REFUSED',
-                       'status_authenticated_exchange':'NOT RUN'}, stream)
+                       'status_untrusted_pipe':'REFUSED', 'status_authenticated_exchange':'NOT RUN'}, stream)
         return 0
     except Exception as exc:
         # Only a fixed stage and exception class, never messages, paths or private data.

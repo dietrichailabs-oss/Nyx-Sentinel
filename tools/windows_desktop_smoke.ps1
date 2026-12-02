@@ -77,7 +77,7 @@ try {
     if (Test-Path -LiteralPath $report -PathType Leaf) {
         $diagnostic=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
         if ($diagnostic.status -eq 'FAIL') {
-            $safePhases=@('token_and_frozen','imports','tk_root','dashboard','status_transport','dashboard_exit','country_planner','report')
+            $safePhases=@('token_and_frozen','imports','tk_root','dashboard','status_transport','status_spoof_pipe','dashboard_exit','country_planner','report')
             $safeTypes=@('OSError','RuntimeError','ValueError','KeyError','AttributeError','TclError','FileNotFoundError','PermissionError','ImportError','ModuleNotFoundError','TypeError','AssertionError')
             if ($diagnostic.phase -in $safePhases -and $diagnostic.exception_type -in $safeTypes) {
                 [ordered]@{ status='FAIL'; phase=$diagnostic.phase; exception_type=$diagnostic.exception_type; firewall='NOT RUN' } | ConvertTo-Json | Set-Content -LiteralPath $Evidence
@@ -87,11 +87,11 @@ try {
     }
     if ($code -ne 0 -or -not (Test-Path -LiteralPath $report -PathType Leaf)) { throw "Frozen restricted smoke failed (exit $code); no safe child diagnostic" }
     $result=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-    if ($result.status -ne 'PASS' -or $result.token_elevated -ne $false -or $result.frozen -ne $true -or $result.firewall -ne 'NOT RUN' -or $result.status_default -ne 'DISABLED' -or $result.status_wrong_account -ne 'REFUSED' -or $result.status_authenticated_exchange -ne 'NOT RUN') { throw 'Unexpected smoke report' }
+    if ($result.status -ne 'PASS' -or $result.token_elevated -ne $false -or $result.frozen -ne $true -or $result.firewall -ne 'NOT RUN' -or $result.status_default -ne 'DISABLED' -or $result.status_wrong_account -ne 'REFUSED' -or $result.status_untrusted_pipe -ne 'REFUSED' -or $result.status_authenticated_exchange -ne 'NOT RUN') { throw 'Unexpected smoke report' }
     $result | Add-Member -NotePropertyName source_commit -NotePropertyValue $env:GITHUB_SHA
     $result | Add-Member -NotePropertyName exe_sha256 -NotePropertyValue (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
     $result | ConvertTo-Json | Set-Content -LiteralPath $Evidence
-    Write-Output 'Frozen restricted-token desktop widget/import/plan smoke PASS; firewall NOT RUN'
+    Write-Output 'Frozen restricted-token desktop widget/import/plan smoke PASS; untrusted local pipe REFUSED; firewall NOT RUN'
 } finally {
     $env:LOCALAPPDATA=$oldLocal
     $env:NYX_SENTINEL_SMOKE_REPORT=$oldReport
