@@ -629,9 +629,35 @@ class Dashboard:
                        wraplength=720, justify="left").pack(anchor="w", pady=(4, 4))
         self.review_button = self._button(review_panel, "Inspect inactive service", self._inspect_review_service)
         self.review_button.pack(anchor="w")
+        if sys.platform == 'win32':
+            self._button(review_panel, "Configure status for this session",
+                         self._configure_windows_status).pack(anchor="w", pady=(4, 0))
         if self.review_endpoint is None or self.review_busy:
             self.review_button.configure(state="disabled")
         self._button(self.main, "Exit application", self.exit).pack(anchor="e", pady=(8, 0))
+
+    def _configure_windows_status(self):
+        """Explicit session-only opt-in; configuration never connects to a service."""
+        if sys.platform != 'win32' or self.closed or self.review_busy:
+            return
+        digest = simpledialog.askstring(
+            "Local status review",
+            "Enter the independently approved plan SHA-256 from your administrator.\n"
+            "This configures status inspection only, not firewall activation.",
+            parent=self.root)
+        if digest is None or self.closed or self.review_busy:
+            return
+        # Invalid replacement must not leave an old authorization selected.
+        self.review_endpoint = None
+        self.review_button.configure(state="disabled")
+        try:
+            from .windows_status import current_account_endpoint
+            self.review_endpoint = current_account_endpoint(digest)
+        except (OSError, ValueError):
+            self.review_status.set("Status configuration refused. No connection attempted.")
+            return
+        self.review_status.set("Configured for this session only. Click Inspect inactive service to connect.")
+        self.review_button.configure(state="normal")
 
     def _inspect_review_service(self):
         if self.closed or self.review_busy or self.review_endpoint is None:
