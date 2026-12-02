@@ -1,7 +1,8 @@
 param(
   [Parameter(Mandatory=$true)][string]$Exe,
   [Parameter(Mandatory=$true)][string]$Scratch,
-  [Parameter(Mandatory=$true)][string]$Evidence
+  [Parameter(Mandatory=$true)][string]$Evidence,
+  [switch]$NativeStatus
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel' -or $env:GITHUB_REF -ne 'refs/heads/engineering/m0.17-native-ci' -or $env:GITHUB_EVENT_NAME -ne 'push') { throw 'Hosted engineering push required' }
@@ -36,7 +37,7 @@ public static class SentinelRestrictedSmoke {
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr h,out uint code);
     [DllImport("kernel32.dll",SetLastError=true)] static extern bool TerminateProcess(IntPtr h,uint code);
     static void Check(bool success,string operation) { if(!success) throw new Win32Exception(Marshal.GetLastWin32Error(),operation); }
-    public static uint Run(string exe,string cwd) {
+    public static uint Run(string exe,string cwd,bool nativeStatus) {
         IntPtr token=IntPtr.Zero, limited=IntPtr.Zero, desktop=IntPtr.Zero;
         Proc child=new Proc();
         try {
@@ -50,7 +51,7 @@ public static class SentinelRestrictedSmoke {
             desktop=CreateDesktopW(name,IntPtr.Zero,IntPtr.Zero,0,0x000F01FF,IntPtr.Zero);
             Check(desktop!=IntPtr.Zero,"create private desktop");
             Startup si=new Startup(); si.cb=Marshal.SizeOf(typeof(Startup)); si.lpDesktop=name;
-            Check(CreateProcessAsUserW(limited,exe,new StringBuilder("\""+exe+"\" --offline-smoke"),IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,cwd,ref si,out child),"launch restricted frozen bundle");
+            Check(CreateProcessAsUserW(limited,exe,new StringBuilder("\""+exe+"\" "+(nativeStatus ? "--native-status-smoke" : "--offline-smoke")),IntPtr.Zero,IntPtr.Zero,false,0,IntPtr.Zero,cwd,ref si,out child),"launch restricted frozen bundle");
             uint wait=WaitForSingleObject(child.process,60000);
             if(wait!=0) {
                 Check(TerminateProcess(child.process,124),"terminate exact timed-out child");
@@ -73,12 +74,12 @@ $oldReport=$env:NYX_SENTINEL_SMOKE_REPORT
 try {
     $env:LOCALAPPDATA=$scratchPath
     $env:NYX_SENTINEL_SMOKE_REPORT=$report
-    $code=[SentinelRestrictedSmoke]::Run($exePath,$scratchPath)
+    $code=[SentinelRestrictedSmoke]::Run($exePath,$scratchPath,$NativeStatus.IsPresent)
     if (Test-Path -LiteralPath $report -PathType Leaf) {
         $diagnostic=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
         if ($diagnostic.status -eq 'FAIL') {
-            $safePhases=@('token_and_frozen','imports','tk_root','dashboard','status_transport','status_spoof_pipe','dashboard_exit','country_planner','report')
-            $safeTypes=@('OSError','RuntimeError','ValueError','KeyError','AttributeError','TclError','FileNotFoundError','PermissionError','ImportError','ModuleNotFoundError','TypeError','AssertionError')
+            $safePhases=@('token_and_frozen','imports','tk_root','dashboard','status_transport','status_spoof_pipe','status_authenticated_exchange','dashboard_exit','country_planner','report')
+            $safeTypes=@('OSError','RuntimeError','ValueError','KeyError','AttributeError','TclError','FileNotFoundError','PermissionError','ImportError','ModuleNotFoundError','TypeError','AssertionError','AdmissionError','Empty')
             if ($diagnostic.phase -in $safePhases -and $diagnostic.exception_type -in $safeTypes) {
                 [ordered]@{ status='FAIL'; phase=$diagnostic.phase; exception_type=$diagnostic.exception_type; firewall='NOT RUN' } | ConvertTo-Json | Set-Content -LiteralPath $Evidence
                 throw "Frozen restricted smoke failed at $($diagnostic.phase): $($diagnostic.exception_type) (exit $code)"
@@ -87,11 +88,16 @@ try {
     }
     if ($code -ne 0 -or -not (Test-Path -LiteralPath $report -PathType Leaf)) { throw "Frozen restricted smoke failed (exit $code); no safe child diagnostic" }
     $result=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
-    if ($result.status -ne 'PASS' -or $result.token_elevated -ne $false -or $result.frozen -ne $true -or $result.firewall -ne 'NOT RUN' -or $result.status_default -ne 'DISABLED' -or $result.status_wrong_account -ne 'REFUSED' -or $result.status_untrusted_pipe -ne 'REFUSED' -or $result.status_authenticated_exchange -ne 'NOT RUN') { throw 'Unexpected smoke report' }
+    if ($result.status -ne 'PASS' -or $result.token_elevated -ne $false -or $result.frozen -ne $true -or $result.firewall -ne 'NOT RUN' -or $result.status_default -ne 'DISABLED') { throw 'Unexpected smoke report' }
+    if ($NativeStatus) {
+        if ($result.status_authenticated_exchange -ne 'PASS' -or $result.status_wrong_account -ne 'NOT RUN' -or $result.status_untrusted_pipe -ne 'NOT RUN') { throw 'Unexpected positive status receipt' }
+    } else {
+        if ($result.status_authenticated_exchange -ne 'NOT RUN' -or $result.status_wrong_account -ne 'REFUSED' -or $result.status_untrusted_pipe -ne 'REFUSED') { throw 'Unexpected negative status receipt' }
+    }
     $result | Add-Member -NotePropertyName source_commit -NotePropertyValue $env:GITHUB_SHA
     $result | Add-Member -NotePropertyName exe_sha256 -NotePropertyValue (Get-FileHash -LiteralPath $exePath -Algorithm SHA256).Hash
     $result | ConvertTo-Json | Set-Content -LiteralPath $Evidence
-    Write-Output 'Frozen restricted-token desktop widget/import/plan smoke PASS; untrusted local pipe REFUSED; firewall NOT RUN'
+    if ($NativeStatus) { Write-Output 'Frozen restricted-token authenticated status exchange PASS; firewall NOT RUN' } else { Write-Output 'Frozen restricted-token desktop widget/import/plan smoke PASS; untrusted local pipe REFUSED; firewall NOT RUN' }
 } finally {
     $env:LOCALAPPDATA=$oldLocal
     $env:NYX_SENTINEL_SMOKE_REPORT=$oldReport

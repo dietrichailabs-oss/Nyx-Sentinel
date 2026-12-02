@@ -8,6 +8,7 @@ on:
       - 'nyx_sentinel/**'
       - 'pyproject.toml'
       - 'tools/windows_desktop_smoke.ps1'
+      - 'tools/windows_status_hosted_*'
 permissions:
   contents: read
 jobs:
@@ -131,6 +132,17 @@ jobs:
           # No installer or bundle binary is retained in the CI artifact.
           Remove-Item -LiteralPath $installer.FullName -Force
           if (Test-Path -LiteralPath $installer.FullName) { throw 'Installer disposal unconfirmed' }
+      - name: Prove native SYSTEM status-only exchange with restricted frozen GUI
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
+          $py = "$root\venv\Scripts\python.exe"
+          New-Item -ItemType Directory -Path "$root\fixture-spec" | Out-Null
+          & $py -I -m PyInstaller --clean --noconfirm --onedir --name NyxSentinelStatusFixture --paths "$env:GITHUB_WORKSPACE" --distpath "$root\fixture-dist" --workpath "$root\fixture-work" --specpath "$root\fixture-spec" tools/windows_status_hosted_server.py
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & ./tools/windows_status_hosted_smoke.ps1 -ServiceBundle "$root\fixture-dist\NyxSentinelStatusFixture" -DesktopExe "$root\stage\bundle\NyxSentinelPreview\NyxSentinelPreview.exe" -Scratch "$root\native-status-scratch" -Evidence "$root\evidence\native-status-fixture.json" -ClientEvidence "$root\evidence\native-status-client.json"
       - name: Retain hashes and build evidence only
         if: always()
         uses: actions/upload-artifact@v4

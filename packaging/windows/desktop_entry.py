@@ -83,7 +83,48 @@ def verify_untrusted_status_pipe():
         api.check(api.CloseHandle(handle))
 
 
-def offline_smoke():
+def verify_authenticated_status(dashboard, sid):
+    """Hosted-only positive fixture; the real GUI sends one authenticated status."""
+    import ctypes as c
+    from ctypes import wintypes as w
+    from ipaddress import ip_network
+    import time
+    from nyx_sentinel import enforcement, ranges, winpipe, windows_status
+    if (os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
+            or os.environ.get('GITHUB_REPOSITORY') != 'dietrichailabs-oss/Nyx-Sentinel'
+            or os.environ.get('GITHUB_REF') != 'refs/heads/engineering/m0.17-native-ci'
+            or os.environ.get('GITHUB_EVENT_NAME') != 'push' or elevated()):
+        raise RuntimeError('hosted restricted fixture required')
+    network = ip_network('8.8.8.0/24')
+    plan = enforcement.build_plan(
+        [ranges.RangeRecord(int(network.network_address), int(network.broadcast_address), 4)],
+        essential=('1.1.1.1/32',), lease_seconds=5)
+    # WaitNamedPipe does not connect or consume the single server session.
+    kernel = c.WinDLL('kernel32', use_last_error=True)
+    wait = kernel.WaitNamedPipeW
+    wait.argtypes = [w.LPCWSTR, w.DWORD]
+    wait.restype = w.BOOL
+    deadline = time.monotonic() + 8
+    while not wait(winpipe.PIPE_NAME, 200):
+        if c.get_last_error() not in (2, 121, 231) or time.monotonic() >= deadline:
+            raise RuntimeError('status fixture not available')
+        time.sleep(0.05)
+    dashboard.review_endpoint = windows_status.WindowsStatusEndpoint(sid, plan.digest)
+    dashboard._navigate('overview')
+    dashboard._navigate('about')
+    if dashboard.review_button.cget('state') != 'normal':
+        raise RuntimeError('explicit status option unavailable')
+    dashboard.review_button.invoke()
+    receipt = dashboard.review_queue.get(timeout=3)
+    expected = (f'Authenticated inactive snapshot: {plan.prefix_count:,} prefixes, '
+                f'{plan.lease_seconds}s reviewed lease. SHA-256 matched. Disconnected. '
+                'No approval or firewall action performed.')
+    if receipt != expected:
+        # Keep the diagnostic bounded: do not emit response data, SIDs or paths.
+        raise RuntimeError('authenticated status exchange refused')
+
+
+def offline_smoke(*, native_status=False):
     """Hosted frozen import/widget smoke; only explicit negative local IPC, no network."""
     import json
     from pathlib import Path
@@ -124,18 +165,22 @@ def offline_smoke():
             phase = 'status_transport'
             # Real native token identity refusal, before opening any named pipe.
             actual_sid = winpipe._Api().process_sid()
-            wrong_sid = 'S-1-5-21-1-2-3-4' if actual_sid != 'S-1-5-21-1-2-3-4' else 'S-1-5-21-1-2-3-5'
-            dashboard.review_endpoint = windows_status.WindowsStatusEndpoint(wrong_sid, 'a'*64)
-            dashboard._navigate('overview')
-            dashboard._navigate('about')
-            if dashboard.review_button.cget('state') != 'normal':
-                raise RuntimeError('explicit status option unavailable')
-            dashboard._inspect_review_service()
-            receipt = dashboard.review_queue.get(timeout=3)
-            if receipt != 'Service inspection refused or unavailable: AdmissionError. No approval sent.':
-                raise RuntimeError('unexpected wrong-account result')
-            phase = 'status_spoof_pipe'
-            verify_untrusted_status_pipe()
+            if native_status:
+                phase = 'status_authenticated_exchange'
+                verify_authenticated_status(dashboard, actual_sid)
+            else:
+                wrong_sid = 'S-1-5-21-1-2-3-4' if actual_sid != 'S-1-5-21-1-2-3-4' else 'S-1-5-21-1-2-3-5'
+                dashboard.review_endpoint = windows_status.WindowsStatusEndpoint(wrong_sid, 'a'*64)
+                dashboard._navigate('overview')
+                dashboard._navigate('about')
+                if dashboard.review_button.cget('state') != 'normal':
+                    raise RuntimeError('explicit status option unavailable')
+                dashboard._inspect_review_service()
+                receipt = dashboard.review_queue.get(timeout=3)
+                if receipt != 'Service inspection refused or unavailable: AdmissionError. No approval sent.':
+                    raise RuntimeError('unexpected wrong-account result')
+                phase = 'status_spoof_pipe'
+                verify_untrusted_status_pipe()
             phase = 'dashboard_exit'
             dashboard.exit()
         except BaseException:
@@ -156,8 +201,10 @@ def offline_smoke():
             json.dump({'status':'PASS','token_elevated':False,'frozen':True,
                        'widgets':'constructed and destroyed','planner':'PASS',
                        'monitor_poll':'NOT RUN','firewall':'NOT RUN','release':'BLOCKED',
-                       'status_default':'DISABLED','status_wrong_account':'REFUSED',
-                       'status_untrusted_pipe':'REFUSED', 'status_authenticated_exchange':'NOT RUN'}, stream)
+                       'status_default':'DISABLED',
+                       'status_wrong_account':'NOT RUN' if native_status else 'REFUSED',
+                       'status_untrusted_pipe':'NOT RUN' if native_status else 'REFUSED',
+                       'status_authenticated_exchange':'PASS' if native_status else 'NOT RUN'}, stream)
         return 0
     except Exception as exc:
         # Only a fixed stage and exception class, never messages, paths or private data.
@@ -174,6 +221,8 @@ def offline_smoke():
 def main():
     if sys.platform == 'win32' and sys.argv[1:] == ['--offline-smoke']:
         return offline_smoke()
+    if sys.platform == 'win32' and sys.argv[1:] == ['--native-status-smoke']:
+        return offline_smoke(native_status=True)
     args = sys.argv[1:]
     if sys.platform != 'win32' or (args and not (len(args) == 3 and args[0] == '--review-status')):
         error('Windows preview: launch without arguments or explicitly supply --review-status SID SHA256.')
