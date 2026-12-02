@@ -75,32 +75,62 @@ function Inventory($root) {
 }
 try {
     if ((Test-Path -LiteralPath $stage) -or (FixtureService)) { throw 'Fixture collision' }
-    $before = Inventory $source
-    Confirm-BuildInventory $before
-    New-Item -ItemType Directory -Path $stage | Out-Null
-    $stageCreated = $true
-    Lock-FixtureItem (Get-Item -LiteralPath $stage)
-    foreach ($item in (Get-ChildItem -LiteralPath $source -Force)) { Copy-Item -LiteralPath $item.FullName -Destination $stage -Recurse }
-    foreach ($item in (Get-ChildItem -LiteralPath $stage -Force -Recurse)) { Lock-FixtureItem $item }
-    $staged = Inventory $stage
-    if ($staged -cne $before) { throw 'Fixture hash mismatch' }
-    Confirm-BuildInventory $staged
-    # Provision the exact synthetic plan separately, after protecting the directory.
-    $planFile = Join-Path $stage 'approved-plan.json'
+    if ($ProductionIdentity) {
+        # Use the actual explicit administrator provisioning candidate; the
+        # hosted test generates only a synthetic plan in its own scratch.
+        $phase = 'production_provision'
+        $planFile = "$Scratch-provision-plan.json"
+        if (Test-Path -LiteralPath $planFile) { throw 'Provisioning input collision' }
     $digest = & python -I -c "import sys; sys.path.insert(0,sys.argv[1]); from pathlib import Path; from ipaddress import ip_network; from nyx_sentinel import enforcement,ranges; from nyx_sentinel.lab_control import encode_plan; n=ip_network('8.8.8.0/24'); p=enforcement.build_plan([ranges.RangeRecord(int(n.network_address),int(n.broadcast_address),4)],essential=('1.1.1.1/32',),lease_seconds=5); Path(sys.argv[2]).write_bytes(encode_plan(p)); print(p.digest)" "$PSScriptRoot/.." $planFile
-    if ($LASTEXITCODE -ne 0 -or $digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Fixture plan provisioning refused' }
-    Lock-FixtureItem (Get-Item -LiteralPath $planFile)
-    $provisioned = Inventory $stage
-    $exe = Join-Path $stage $exeName
-    $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-    $phase = 'scm_registration'
-    # Unique manual own-process LocalSystem service, never installed on a
-    # non-hosted runner; no firewall, recovery restart or boot-start action.
-    $binaryPath = '"' + $exe + '" --scm ' + $name + ' ' + $sid + ' ' + $digest
-    New-Service -Name $name -BinaryPathName $binaryPath -StartupType Manual | Out-Null
-    $serviceRegistered = $true
-    $cfg = FixtureService
-    if (-not $cfg -or $cfg.StartName -ne 'LocalSystem' -or $cfg.StartMode -ne 'Manual' -or $cfg.ServiceType -ne 'Own Process' -or $cfg.PathName -cne $binaryPath) { throw 'SCM configuration refused' }
+        if ($LASTEXITCODE -ne 0 -or $digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Fixture plan provisioning refused' }
+        $receiptHash = (Get-FileHash -LiteralPath $ExpectedInventory -Algorithm SHA256).Hash.ToLowerInvariant()
+        $provision = "$PSScriptRoot/../packaging/windows/status_provision.ps1"
+        try {
+            $refused = $false
+            try {
+                & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 ('0' * 64) -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
+            } catch { $refused = $_.Exception.Message -eq 'Independent receipt hash mismatch' }
+            if (-not $refused -or (Test-Path -LiteralPath $stage) -or (FixtureService)) { throw 'Wrong receipt pin negative refused' }
+            & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
+            $stageCreated = $true
+            $serviceRegistered = $true
+        } finally { Remove-Item -LiteralPath $planFile -Force }
+        $planFile = Join-Path $stage 'approved-plan.json'
+        $provisioned = Inventory $stage
+        $exe = Join-Path $stage $exeName
+        $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        $cfg = FixtureService
+        if ($cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0) { throw 'Provisioning started service unexpectedly' }
+        if ([SentinelScmPipeProbe]::WaitNamedPipe($pipe,50) -or [Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 2) { throw 'Provisioning opened status pipe unexpectedly' }
+        Write-Output 'Explicit production provisioning: wrong receipt pin refused before mutation; exact manual stopped service and absent pipe PASS'
+    } else {
+        $before = Inventory $source
+        Confirm-BuildInventory $before
+        New-Item -ItemType Directory -Path $stage | Out-Null
+        $stageCreated = $true
+        Lock-FixtureItem (Get-Item -LiteralPath $stage)
+        foreach ($item in (Get-ChildItem -LiteralPath $source -Force)) { Copy-Item -LiteralPath $item.FullName -Destination $stage -Recurse }
+        foreach ($item in (Get-ChildItem -LiteralPath $stage -Force -Recurse)) { Lock-FixtureItem $item }
+        $staged = Inventory $stage
+        if ($staged -cne $before) { throw 'Fixture hash mismatch' }
+        Confirm-BuildInventory $staged
+        # Provision the exact synthetic plan separately, after protecting the directory.
+        $planFile = Join-Path $stage 'approved-plan.json'
+        $digest = & python -I -c "import sys; sys.path.insert(0,sys.argv[1]); from pathlib import Path; from ipaddress import ip_network; from nyx_sentinel import enforcement,ranges; from nyx_sentinel.lab_control import encode_plan; n=ip_network('8.8.8.0/24'); p=enforcement.build_plan([ranges.RangeRecord(int(n.network_address),int(n.broadcast_address),4)],essential=('1.1.1.1/32',),lease_seconds=5); Path(sys.argv[2]).write_bytes(encode_plan(p)); print(p.digest)" "$PSScriptRoot/.." $planFile
+        if ($LASTEXITCODE -ne 0 -or $digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Fixture plan provisioning refused' }
+        Lock-FixtureItem (Get-Item -LiteralPath $planFile)
+        $provisioned = Inventory $stage
+        $exe = Join-Path $stage $exeName
+        $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
+        $phase = 'scm_registration'
+        # Unique manual own-process LocalSystem service, never installed on a
+        # non-hosted runner; no firewall, recovery restart or boot-start action.
+        $binaryPath = '"' + $exe + '" --scm ' + $name + ' ' + $sid + ' ' + $digest
+        New-Service -Name $name -BinaryPathName $binaryPath -StartupType Manual | Out-Null
+        $serviceRegistered = $true
+        $cfg = FixtureService
+        if (-not $cfg -or $cfg.StartName -ne 'LocalSystem' -or $cfg.StartMode -ne 'Manual' -or $cfg.ServiceType -ne 'Own Process' -or $cfg.PathName -cne $binaryPath) { throw 'SCM configuration refused' }
+    }
     $phase = 'scm_start'
     & sc.exe start $name | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'SCM start refused' }

@@ -242,6 +242,21 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertNotIn('windows_status_service', build.MODULES)
         self.assertNotIn('status_service_entry.py', build.RECIPE)
 
+    def test_explicit_production_provisioning_is_inactive_and_receipt_bound(self):
+        script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
+        smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
+        self.assertIn('PROVISION INACTIVE STATUS ONLY', script)
+        self.assertIn('Independent receipt hash mismatch', script)
+        self.assertLess(script.index('Confirm-StatusInventory $inventory'), script.index('New-Item -ItemType Directory -Path $stage'))
+        self.assertLess(script.index('Confirm-StatusInventory (Get-StatusInventory $stage)'), script.index('New-Service -Name $name'))
+        self.assertIn('-StartupType Manual', script)
+        self.assertNotIn('Start-Service', script)
+        self.assertNotIn('sc.exe start', script)
+        self.assertIn('Wrong receipt pin negative refused', smoke)
+        self.assertIn('Provisioning opened status pipe unexpectedly', smoke)
+        self.assertIn('status_provision.ps1', smoke)
+        self.assertNotIn('status_provision.ps1', build.RECIPE)
+
     def test_isolated_staged_country_import_and_planner(self):
         stage = build.stage(ROOT, self.root / 'stage')
         # Import only the staged source, not a checkout or ambient installation.
