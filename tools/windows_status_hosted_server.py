@@ -1,5 +1,6 @@
 """Non-distributable hosted fixture: synthetic status only, no service installation."""
 import sys
+from threading import Event, Timer
 from ipaddress import ip_network
 
 from nyx_sentinel import enforcement, ranges, windows_review, winpipe
@@ -20,9 +21,22 @@ def main():
             [ranges.RangeRecord(int(network.network_address), int(network.broadcast_address), 4)],
             essential=('1.1.1.1/32',), lease_seconds=5)
         phase = 'exchange'
-        state = windows_review.serve_once(plan, client_sid=sid, accept_timeout=30,
-                                          session_timeout=2, status_only=True)
-        return 0 if state == 'READY_FOR_REVIEW' else 16
+        stop = Event()
+        result = windows_review.serve_status_sessions(plan, client_sid=sid, max_sessions=2,
+                                                       stop_event=stop, accept_timeout=30,
+                                                       session_timeout=2)
+        if result != (2, 'LIMIT_REACHED'):
+            return 16
+        # A third idle listener must close cooperatively, not by process kill.
+        timer = Timer(0.5, stop.set)
+        timer.start()
+        try:
+            result = windows_review.serve_status_sessions(plan, client_sid=sid, max_sessions=1,
+                                                           stop_event=stop, accept_timeout=10)
+        finally:
+            timer.cancel()
+            timer.join()
+        return 0 if result == (0, 'STOPPED') else 16
     except Exception as exc:
         # Bounded exit categories only; no raw privileged-process diagnostics.
         if phase == 'identity':

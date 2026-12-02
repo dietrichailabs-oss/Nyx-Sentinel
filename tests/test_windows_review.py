@@ -171,6 +171,72 @@ class AdapterTests(unittest.TestCase):
             connect.assert_not_called()
 
 
+class StatusLifecycleTests(unittest.TestCase):
+    def test_bounded_sessions_and_fresh_listener(self):
+        stop = threading.Event()
+        with patch.object(windows_review, 'serve_once', return_value='READY_FOR_REVIEW') as serve:
+            self.assertEqual(windows_review.serve_status_sessions(make_plan(), client_sid=SID,
+                max_sessions=2, stop_event=stop), (2, 'LIMIT_REACHED'))
+        self.assertEqual(serve.call_count, 2)
+        for call in serve.call_args_list:
+            self.assertIs(call.kwargs['status_only'], True)
+            self.assertIs(call.kwargs['stop_event'], stop)
+
+    def test_refused_session_never_reopens(self):
+        stop = threading.Event()
+        with patch.object(windows_review, 'serve_once', side_effect=AdmissionError('refused')) as serve:
+            with self.assertRaises(AdmissionError):
+                windows_review.serve_status_sessions(make_plan(), client_sid=SID,
+                    max_sessions=2, stop_event=stop)
+        serve.assert_called_once()
+
+    def test_cooperative_stop_distinct_from_completion(self):
+        stop = threading.Event()
+        def stopped(*args, **kwargs):
+            stop.set()
+            raise winpipe.PipeStopped('stopped')
+        with patch.object(windows_review, 'serve_once', side_effect=stopped) as serve:
+            self.assertEqual(windows_review.serve_status_sessions(make_plan(), client_sid=SID,
+                max_sessions=2, stop_event=stop), (0, 'STOPPED'))
+            self.assertEqual(windows_review.serve_status_sessions(make_plan(), client_sid=SID,
+                max_sessions=2, stop_event=stop), (0, 'STOPPED'))
+        serve.assert_called_once()
+
+    def test_invalid_bounds_never_open(self):
+        with patch.object(windows_review, 'serve_once') as serve:
+            for n, event in ((0, threading.Event()), (17, threading.Event()), (True, threading.Event()), (1, None)):
+                with self.assertRaises(AdmissionError):
+                    windows_review.serve_status_sessions(make_plan(), client_sid=SID,
+                        max_sessions=n, stop_event=event)
+        serve.assert_not_called()
+
+    def test_idle_listener_stop_closes_exact_handle(self):
+        stop = threading.Event()
+        api = Mock()
+        api.process_sid.return_value = winpipe.SYSTEM_SID
+        api.CreateNamedPipeW.return_value = 456
+        api.checked_handle.side_effect = lambda x: x
+        def poll(*args):
+            stop.set()
+            return False
+        api.ConnectNamedPipe.side_effect = poll
+        with patch.object(winpipe, '_Api', return_value=api), \
+             patch.object(C, 'get_last_error', return_value=536, create=True):
+            with self.assertRaises(winpipe.PipeStopped):
+                with winpipe.listen(SID, stop_event=stop): self.fail('unexpected client')
+        api.CloseHandle.assert_called_once_with(456)
+
+    def test_stopped_session_never_reads_or_writes(self):
+        stop = threading.Event()
+        stop.set()
+        api = Mock()
+        stream = winpipe._Stream(api, 123, winpipe._deadline(1), stop_event=stop)
+        with self.assertRaises(winpipe.PipeStopped): stream.recv(1)
+        with self.assertRaises(winpipe.PipeStopped): stream.sendall(b'x')
+        api.ReadFile.assert_not_called()
+        api.WriteFile.assert_not_called()
+
+
 class ProtocolTests(unittest.TestCase):
     def exchange(self, fn, *, expected_errors=(), status_only=False):
         gen = ReviewGeneration(make_plan(), client_uid=0)

@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import sys
 import struct
+from threading import Event
 from . import winpipe
 from .lab_control import load_approved_plan
 from .review_broker import ReviewGeneration
@@ -55,14 +56,46 @@ def _serve_authenticated(stream, generation, *, status_only=False):
             generation.close(token)
 
 
-def serve_once(plan, *, client_sid, accept_timeout=15, session_timeout=2, status_only=False):
+def serve_once(plan, *, client_sid, accept_timeout=15, session_timeout=2, status_only=False, stop_event=None):
     if type(status_only) is not bool:
         raise AdmissionError('explicit Windows server mode required')
     sid = winpipe.account_sid(client_sid)
     generation = ReviewGeneration(plan, client_uid=0)
-    with winpipe.listen(sid, accept_timeout=accept_timeout, session_timeout=session_timeout) as stream:
+    with winpipe.listen(sid, accept_timeout=accept_timeout, session_timeout=session_timeout, stop_event=stop_event) as stream:
         _serve_authenticated(stream, generation, status_only=status_only)
     return generation.state
+
+
+def serve_status_sessions(plan, *, client_sid, max_sessions, stop_event,
+                          accept_timeout=15, session_timeout=2):
+    """Bounded, review-only service-host building block; no installation or activation.
+
+    Each completed exchange closes its pipe and starts a fresh generation.
+    A stop during accept or I/O is distinct from a completed exchange.
+    Unexpected authentication, framing and timeout failures propagate; do not
+    reopen automatically following a refused session.
+    """
+    if type(max_sessions) is not int or not 1 <= max_sessions <= 16:
+        raise AdmissionError('explicit bounded status session count required')
+    if not isinstance(stop_event, Event):
+        raise AdmissionError('explicit status service stop event required')
+    sid = winpipe.account_sid(client_sid)
+    completed = 0
+    while completed < max_sessions:
+        if stop_event.is_set():
+            return completed, 'STOPPED'
+        try:
+            state = serve_once(plan, client_sid=sid, accept_timeout=accept_timeout,
+                               session_timeout=session_timeout, status_only=True,
+                               stop_event=stop_event)
+        except winpipe.PipeStopped:
+            if not stop_event.is_set():
+                raise
+            return completed, 'STOPPED'
+        if state != 'READY_FOR_REVIEW':
+            raise AdmissionError('unexpected status service state')
+        completed += 1
+    return completed, 'LIMIT_REACHED'
 
 
 def _client_exchange(stream, digest, exercise_review):

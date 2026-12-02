@@ -11,6 +11,7 @@ from ctypes import wintypes as W
 import os
 import re
 import time
+from threading import Event
 from contextlib import contextmanager
 from .review_wire import AdmissionError, MAX_MESSAGE
 
@@ -29,6 +30,18 @@ INVALID_HANDLE = C.c_void_p(-1).value
 
 # Fixed refusal categories distinguish access failures without exposing a native
 # path, SID, descriptor, response body or raw system message to the desktop.
+class PipeStopped(AdmissionError):
+    """Cooperative stop of a dedicated status listener; never a success receipt."""
+
+
+def _check_stop(stop_event):
+    if stop_event is not None:
+        if not isinstance(stop_event, Event):
+            raise AdmissionError('invalid Windows listener stop event')
+        if stop_event.is_set():
+            raise PipeStopped('Windows status listener stopped')
+
+
 class PipeOpenPermissionError(PermissionError):
     pass
 
@@ -212,14 +225,16 @@ class _Api:
 
 
 class _Stream:
-    def __init__(self, api, handle, deadline, *, peer_sid=None):
+    def __init__(self, api, handle, deadline, *, peer_sid=None, stop_event=None):
         self.api, self.handle, self.deadline, self.peer_sid = api, handle, deadline, peer_sid
+        self.stop_event = stop_event
 
     def recv(self, n):
         if type(n) is not int or not 0 < n <= MAX_IO:
             raise AdmissionError('invalid Windows pipe read size')
         buf, count = C.create_string_buffer(n), W.DWORD()
         while True:
+            _check_stop(self.stop_event)
             _remaining(self.deadline)
             if self.api.ReadFile(self.handle, buf, n, C.byref(count), None):
                 if not count.value or count.value > n:
@@ -241,6 +256,7 @@ class _Stream:
         if type(data) is not bytes or not 0 < len(data) <= MAX_IO:
             raise AdmissionError('invalid Windows pipe write size')
         while data:
+            _check_stop(self.stop_event)
             _remaining(self.deadline)
             count = W.DWORD()
             buf = C.create_string_buffer(data)
@@ -254,8 +270,9 @@ class _Stream:
 
 
 @contextmanager
-def listen(sid, *, accept_timeout=15, session_timeout=2):
+def listen(sid, *, accept_timeout=15, session_timeout=2, stop_event=None):
     sid = account_sid(sid)
+    _check_stop(stop_event)
     _deadline(session_timeout)
     _deadline(accept_timeout)
     api = _Api()
@@ -273,6 +290,7 @@ def listen(sid, *, accept_timeout=15, session_timeout=2):
         api.authenticate_pipe(handle, sid)
         end = _deadline(accept_timeout)
         while True:
+            _check_stop(stop_event)
             _remaining(end)
             if not api.ConnectNamedPipe(handle, None):
                 err = C.get_last_error()
@@ -281,7 +299,8 @@ def listen(sid, *, accept_timeout=15, session_timeout=2):
                 if err != 536: # ERROR_PIPE_LISTENING
                     raise C.WinError(err)
             _pause(end)
-        yield _Stream(api, handle, _deadline(session_timeout), peer_sid=sid)
+        _check_stop(stop_event)
+        yield _Stream(api, handle, _deadline(session_timeout), peer_sid=sid, stop_event=stop_event)
     finally:
         api.CloseHandle(handle)
 

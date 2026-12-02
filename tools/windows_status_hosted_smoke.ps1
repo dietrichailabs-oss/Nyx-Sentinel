@@ -58,12 +58,13 @@ try {
     # no elevation of the desktop and no changes to any firewall.
     $action = New-ScheduledTaskAction -Execute $exe -Argument $sid -WorkingDirectory $stage
     $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 1) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
     Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings | Out-Null
     $taskRegistered = $true
     Start-ScheduledTask -TaskName $name
     $phase = 'restricted_client'
     & "$PSScriptRoot\windows_desktop_smoke.ps1" -Exe $DesktopExe -Scratch $Scratch -Evidence $ClientEvidence -NativeStatus
+    & "$PSScriptRoot\windows_desktop_smoke.ps1" -Exe $DesktopExe -Scratch "$Scratch-repeat" -Evidence "$ClientEvidence.repeat.json" -NativeStatus
     $phase = 'server_exit'
     $end = [DateTime]::UtcNow.AddSeconds(10)
     do {
@@ -107,5 +108,5 @@ try {
         Write-Output "Hosted status fixture diagnostic: phase=$phase; exception_type=$serverCategory"
     }
 }
-[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $before);server='SYSTEM synthetic status only';client='restricted private desktop';task_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
-Write-Output 'Hosted SYSTEM status-only fixture and frozen restricted GUI exchange PASS; task and payload removed; firewall NOT RUN'
+[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $before);server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=2;idle_cooperative_stop='PASS';task_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
+Write-Output 'Hosted SYSTEM status-only fixture: two restricted GUI exchanges and idle cooperative stop PASS; task and payload removed; firewall NOT RUN'
