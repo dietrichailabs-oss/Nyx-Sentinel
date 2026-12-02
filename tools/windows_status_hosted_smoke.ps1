@@ -3,20 +3,26 @@ param(
   [Parameter(Mandatory=$true)][string]$DesktopExe,
   [Parameter(Mandatory=$true)][string]$Scratch,
   [Parameter(Mandatory=$true)][string]$Evidence,
-  [Parameter(Mandatory=$true)][string]$ClientEvidence
+  [Parameter(Mandatory=$true)][string]$ClientEvidence,
+  [switch]$ProductionIdentity,
+  [string]$ExpectedInventory
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel' -or $env:GITHUB_REF -ne 'refs/heads/engineering/m0.17-native-ci' -or $env:GITHUB_EVENT_NAME -ne 'push') { throw 'Hosted engineering push required' }
 $source = (Resolve-Path -LiteralPath $ServiceBundle).Path
-if ((Split-Path $source -Leaf) -ne 'NyxSentinelStatusFixture' -or (Test-Path -LiteralPath $Evidence) -or (Test-Path -LiteralPath $ClientEvidence)) { throw 'Unexpected fixture inputs' }
-if (-not (Test-Path -LiteralPath (Join-Path $source 'NyxSentinelStatusFixture.exe') -PathType Leaf)) { throw 'Exact fixture executable required' }
+$bundleName = if ($ProductionIdentity) { 'NyxSentinelStatus' } else { 'NyxSentinelStatusFixture' }
+$exeName = "$bundleName.exe"
+if ((Split-Path $source -Leaf) -cne $bundleName -or (Test-Path -LiteralPath $Evidence) -or (Test-Path -LiteralPath $ClientEvidence)) { throw 'Unexpected fixture inputs' }
+if (-not (Test-Path -LiteralPath (Join-Path $source $exeName) -PathType Leaf)) { throw 'Exact status executable required' }
+if ($ProductionIdentity -and -not $ExpectedInventory) { throw 'Production identity requires independent build inventory' }
+if (-not $ProductionIdentity -and $ExpectedInventory) { throw 'Unexpected fixture inventory' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 if ($sid -notmatch '^S-1-(5-21|12-1)(-[0-9]{1,10}){4}$' -or -not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Hosted administrator fixture launcher required' }
 $parent = [Environment]::GetFolderPath('ProgramFiles')
 if ((Get-Item -LiteralPath $parent).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe fixture parent' }
-$name = 'NyxSentinelStatusFixture_' + [Guid]::NewGuid().ToString('N')
-$stage = Join-Path $parent $name
+$name = if ($ProductionIdentity) { 'NyxSentinelStatus' } else { 'NyxSentinelStatusFixture_' + [Guid]::NewGuid().ToString('N') }
+$stage = Join-Path $parent $(if ($ProductionIdentity) { 'NyxSentinel' } else { $name })
 $serviceRegistered = $false
 $serviceProcess = $null
 $stageCreated = $false
@@ -45,6 +51,19 @@ function Lock-FixtureItem($item) {
     if ($actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or -not $actual.AreAccessRulesProtected -or $rules.Count -ne 2) { throw 'Fixture custody refused' }
     if (@($rules | Where-Object { $_.IdentityReference.Value -notin @('S-1-5-18','S-1-5-32-544') -or $_.AccessControlType -ne 'Allow' -or $_.FileSystemRights -ne [Security.AccessControl.FileSystemRights]::FullControl }).Count -ne 0 -or @($rules.IdentityReference.Value | Sort-Object -Unique).Count -ne 2) { throw 'Fixture ACL refused' }
 }
+# Verify the separately captured build inventory, not merely a fresh hash of
+# whatever happens to be present at provisioning time.
+function Confirm-BuildInventory($actual) {
+    if (-not $ProductionIdentity) { return }
+    $expected = Get-Content -LiteralPath $ExpectedInventory -Raw | ConvertFrom-Json -AsHashtable
+    if ($expected.source_commit -cne $env:GITHUB_SHA -or $expected.mode -cne 'STATUS_ONLY' -or -not $expected.files) { throw 'Expected exact status build receipt' }
+    $files = $actual | ConvertFrom-Json -AsHashtable
+    if ($files.Count -ne $expected.files.Count) { throw 'Status bundle count mismatch' }
+    foreach ($key in $files.Keys) {
+        $normalized = $key.Replace('\','/')
+        if (-not $expected.files.Contains($normalized) -or $expected.files[$normalized] -cnotmatch '^[a-f0-9]{64}$' -or $files[$key].ToLowerInvariant() -cne $expected.files[$normalized]) { throw 'Status bundle identity mismatch' }
+    }
+}
 function Inventory($root) {
     $items = @(Get-Item -LiteralPath $root) + @(Get-ChildItem -LiteralPath $root -Force -Recurse)
     $result = [ordered]@{}
@@ -57,19 +76,22 @@ function Inventory($root) {
 try {
     if ((Test-Path -LiteralPath $stage) -or (FixtureService)) { throw 'Fixture collision' }
     $before = Inventory $source
+    Confirm-BuildInventory $before
     New-Item -ItemType Directory -Path $stage | Out-Null
     $stageCreated = $true
     Lock-FixtureItem (Get-Item -LiteralPath $stage)
     foreach ($item in (Get-ChildItem -LiteralPath $source -Force)) { Copy-Item -LiteralPath $item.FullName -Destination $stage -Recurse }
     foreach ($item in (Get-ChildItem -LiteralPath $stage -Force -Recurse)) { Lock-FixtureItem $item }
-    if ((Inventory $stage) -ne $before) { throw 'Fixture hash mismatch' }
+    $staged = Inventory $stage
+    if ($staged -cne $before) { throw 'Fixture hash mismatch' }
+    Confirm-BuildInventory $staged
     # Provision the exact synthetic plan separately, after protecting the directory.
     $planFile = Join-Path $stage 'approved-plan.json'
     $digest = & python -I -c "import sys; sys.path.insert(0,sys.argv[1]); from pathlib import Path; from ipaddress import ip_network; from nyx_sentinel import enforcement,ranges; from nyx_sentinel.lab_control import encode_plan; n=ip_network('8.8.8.0/24'); p=enforcement.build_plan([ranges.RangeRecord(int(n.network_address),int(n.broadcast_address),4)],essential=('1.1.1.1/32',),lease_seconds=5); Path(sys.argv[2]).write_bytes(encode_plan(p)); print(p.digest)" "$PSScriptRoot/.." $planFile
     if ($LASTEXITCODE -ne 0 -or $digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Fixture plan provisioning refused' }
     Lock-FixtureItem (Get-Item -LiteralPath $planFile)
     $provisioned = Inventory $stage
-    $exe = Join-Path $stage 'NyxSentinelStatusFixture.exe'
+    $exe = Join-Path $stage $exeName
     $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
     $phase = 'scm_registration'
     # Unique manual own-process LocalSystem service, never installed on a
@@ -236,5 +258,5 @@ try {
         Write-Output "Hosted status fixture diagnostic: phase=$phase; exception_type=$serverCategory"
     }
 }
-[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $provisioned);approved_plan_custody='PASS';unauthorized_plan_acl_refusal='PASS';wrong_approved_digest_refusal='PASS';server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=3;idle_beyond_30_seconds='PASS';manual_recovery='PASS';idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
-Write-Output 'Hosted SCM SYSTEM status-only fixture: protected approved plan, unauthorized ACL and wrong approved digest refusal, idle beyond 30 seconds, three restricted GUI exchanges including manual recovery, SCM idle stop and service deletion PASS; payload removed; firewall NOT RUN'
+[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;service_identity=$bundleName;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $provisioned);approved_plan_custody='PASS';unauthorized_plan_acl_refusal='PASS';wrong_approved_digest_refusal='PASS';server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=3;idle_beyond_30_seconds='PASS';manual_recovery='PASS';idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
+Write-Output "Hosted SCM SYSTEM status-only ${bundleName}: protected approved plan, unauthorized ACL and wrong approved digest refusal, idle beyond 30 seconds, three restricted GUI exchanges including manual recovery, SCM idle stop and service deletion PASS; payload removed; firewall NOT RUN"

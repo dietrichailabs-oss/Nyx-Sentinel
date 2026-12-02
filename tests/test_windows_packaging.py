@@ -225,6 +225,23 @@ class WindowsStagingTests(unittest.TestCase):
             self.assertIn(name, build.MODULES)
             self.assertNotIn('nyx_sentinel.' + name, excluded)
 
+    def test_production_status_service_is_separate_and_inventory_bound(self):
+        workflow = (ROOT / '.github/workflows/windows-desktop-build.yml').read_text()
+        script = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
+        entry_path = ROOT / 'packaging/windows/status_service_entry.py'
+        self.assertIn('main(production=True)', entry_path.read_text())
+        self.assertIn('--name NyxSentinelStatus', workflow)
+        self.assertIn('-ProductionIdentity -ExpectedInventory', workflow)
+        self.assertIn('status-service-build.json', workflow)
+        self.assertIn('Confirm-BuildInventory $before', script)
+        self.assertIn('Confirm-BuildInventory $staged', script)
+        self.assertLess(script.index('Confirm-BuildInventory $staged'),
+                        script.index('New-Service -Name $name'))
+        self.assertIn("if ((Test-Path -LiteralPath $stage) -or (FixtureService))", script)
+        self.assertIn("RUNNER_ENVIRONMENT -ne 'github-hosted'", script)
+        self.assertNotIn('windows_status_service', build.MODULES)
+        self.assertNotIn('status_service_entry.py', build.RECIPE)
+
     def test_isolated_staged_country_import_and_planner(self):
         stage = build.stage(ROOT, self.root / 'stage')
         # Import only the staged source, not a checkout or ambient installation.

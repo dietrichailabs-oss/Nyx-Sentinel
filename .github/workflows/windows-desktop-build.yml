@@ -148,17 +148,26 @@ jobs:
           # No installer or bundle binary is retained in the CI artifact.
           Remove-Item -LiteralPath $installer.FullName -Force
           if (Test-Path -LiteralPath $installer.FullName) { throw 'Installer disposal unconfirmed' }
-      - name: Prove native SYSTEM status-only exchange with restricted frozen GUI
+      - name: Build exact production-identity status-only service separately from GUI
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
           $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
           $py = "$root\venv\Scripts\python.exe"
-          New-Item -ItemType Directory -Path "$root\fixture-spec" | Out-Null
-          & $py -I -m PyInstaller --clean --noconfirm --onedir --name NyxSentinelStatusFixture --paths "$env:GITHUB_WORKSPACE" --distpath "$root\fixture-dist" --workpath "$root\fixture-work" --specpath "$root\fixture-spec" tools/windows_status_hosted_server.py
+          New-Item -ItemType Directory -Path "$root\service-spec" | Out-Null
+          & $py -I -m PyInstaller --clean --noconfirm --onedir --name NyxSentinelStatus --paths "$env:GITHUB_WORKSPACE" --distpath "$root\service-dist" --workpath "$root\service-work" --specpath "$root\service-spec" packaging/windows/status_service_entry.py
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          & ./tools/windows_status_hosted_smoke.ps1 -ServiceBundle "$root\fixture-dist\NyxSentinelStatusFixture" -DesktopExe "$root\stage\bundle\NyxSentinelPreview\NyxSentinelPreview.exe" -Scratch "$root\native-status-scratch" -Evidence "$root\evidence\native-status-fixture.json" -ClientEvidence "$root\evidence\native-status-client.json"
+          $bundle = "$root/service-dist/NyxSentinelStatus"
+          & $py -I -c "import runpy,sys,json,os; from pathlib import Path; m=runpy.run_path(sys.argv[1]); root=Path(sys.argv[2]); m['verify_x64_pe'](root/'NyxSentinelStatus.exe'); print(json.dumps({'mode':'STATUS_ONLY','source_commit':os.environ['GITHUB_SHA'],'files':m['inventory'](root),'release':'BLOCKED'}))" packaging/windows/build_preview.py $bundle | Set-Content "$root/evidence/status-service-build.json"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Provision exact production-identity service on disposable hosted Windows only
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
+          & ./tools/windows_status_hosted_smoke.ps1 -ProductionIdentity -ExpectedInventory "$root/evidence/status-service-build.json" -ServiceBundle "$root/service-dist/NyxSentinelStatus" -DesktopExe "$root/stage/bundle/NyxSentinelPreview/NyxSentinelPreview.exe" -Scratch "$root/native-status-scratch" -Evidence "$root/evidence/native-status-fixture.json" -ClientEvidence "$root/evidence/native-status-client.json"
       - name: Retain hashes and build evidence only
         if: always()
         uses: actions/upload-artifact@v4
