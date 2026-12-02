@@ -79,7 +79,7 @@ try {
         $diagnostic=Get-Content -LiteralPath $report -Raw | ConvertFrom-Json
         if ($diagnostic.status -eq 'FAIL') {
             $safePhases=@('token_and_frozen','imports','tk_root','dashboard','status_transport','status_spoof_pipe','status_authenticated_exchange','status_auth_plan','status_auth_wait','status_auth_button','status_auth_response','dashboard_exit','country_planner','report')
-            $safeTypes=@('OSError','RuntimeError','ValueError','KeyError','AttributeError','TclError','FileNotFoundError','PermissionError','ImportError','ModuleNotFoundError','TypeError','AssertionError','AdmissionError','Empty','TimeoutError')
+            $safeTypes=@('OSError','RuntimeError','ValueError','KeyError','AttributeError','TclError','FileNotFoundError','PermissionError','ImportError','ModuleNotFoundError','TypeError','AssertionError','AdmissionError','Empty','TimeoutError','PipeOpenPermissionError','PipeAclPermissionError','PipeModePermissionError','PipeReadPermissionError','PipeWritePermissionError')
             if ($diagnostic.phase -in $safePhases -and $diagnostic.exception_type -in $safeTypes) {
                 [ordered]@{ status='FAIL'; phase=$diagnostic.phase; exception_type=$diagnostic.exception_type; firewall='NOT RUN' } | ConvertTo-Json | Set-Content -LiteralPath $Evidence
                 throw "Frozen restricted smoke failed at $($diagnostic.phase): $($diagnostic.exception_type) (exit $code)"

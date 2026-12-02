@@ -24,6 +24,31 @@ MAX_IO = MAX_MESSAGE + 4
 INVALID_HANDLE = C.c_void_p(-1).value
 
 
+# Fixed refusal categories distinguish access failures without exposing a native
+# path, SID, descriptor, response body or raw system message to the desktop.
+class PipeOpenPermissionError(PermissionError):
+    pass
+
+class PipeAclPermissionError(PermissionError):
+    pass
+
+class PipeModePermissionError(PermissionError):
+    pass
+
+class PipeReadPermissionError(PermissionError):
+    pass
+
+class PipeWritePermissionError(PermissionError):
+    pass
+
+
+def _permission_call(kind, operation, *args):
+    try:
+        return operation(*args)
+    except PermissionError:
+        raise kind('Windows pipe access refused') from None
+
+
 def account_sid(sid):
     # Limit this prototype to ordinary local/domain and Entra user SID shapes.
     # Exact TokenUser comparison is still required; syntax is not authorization.
@@ -203,7 +228,10 @@ class _Stream:
             if err in (109, 233): # broken / not connected
                 return b''
             if err != 232: # no data: bounded polling
-                raise C.WinError(err)
+                failure = C.WinError(err)
+                if isinstance(failure, PermissionError):
+                    raise PipeReadPermissionError('Windows pipe read refused') from None
+                raise failure
             _pause(self.deadline)
 
     def sendall(self, data):
@@ -213,7 +241,8 @@ class _Stream:
             _remaining(self.deadline)
             count = W.DWORD()
             buf = C.create_string_buffer(data)
-            self.api.check(self.api.WriteFile(self.handle, buf, len(data), C.byref(count), None))
+            _permission_call(PipeWritePermissionError, lambda: self.api.check(
+                self.api.WriteFile(self.handle, buf, len(data), C.byref(count), None)))
             if count.value > len(data):
                 raise AdmissionError('invalid pipe write count')
             if not count.value:
@@ -263,11 +292,13 @@ def connect(sid, *, timeout=1.5):
         raise AdmissionError('client process account differs from approved SID')
     # OPEN_EXISTING; identification-level SQOS, static context. No generic
     # write, handle inheritance, retry, alternate server or remote pipe name.
-    handle = api.checked_handle(api.CreateFileW(PIPE_NAME, CLIENT_ACCESS, 0, None, 3, 0x110000, None))
+    handle = _permission_call(PipeOpenPermissionError, lambda: api.checked_handle(
+        api.CreateFileW(PIPE_NAME, CLIENT_ACCESS, 0, None, 3, 0x110000, None)))
     try:
-        api.authenticate_pipe(handle, sid)
+        _permission_call(PipeAclPermissionError, api.authenticate_pipe, handle, sid)
         mode = W.DWORD(1) # byte read mode + PIPE_NOWAIT
-        api.check(api.SetNamedPipeHandleState(handle, C.byref(mode), None, None))
+        _permission_call(PipeModePermissionError, lambda: api.check(
+            api.SetNamedPipeHandleState(handle, C.byref(mode), None, None)))
         _remaining(end)
         yield _Stream(api, handle, end)
     finally:

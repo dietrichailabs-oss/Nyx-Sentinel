@@ -131,7 +131,10 @@ def verify_authenticated_status(dashboard, sid, stage):
     if receipt != expected:
         # Only exact fixed GUI refusal messages are classified; never emit the
         # received text, response data, SIDs or paths.
-        for kind in (winpipe.AdmissionError, PermissionError, TimeoutError, FileNotFoundError, OSError, ValueError):
+        for kind in (winpipe.AdmissionError, winpipe.PipeOpenPermissionError,
+                     winpipe.PipeAclPermissionError, winpipe.PipeModePermissionError,
+                     winpipe.PipeReadPermissionError, winpipe.PipeWritePermissionError,
+                     PermissionError, TimeoutError, FileNotFoundError, OSError, ValueError):
             if receipt == f'Service inspection refused or unavailable: {kind.__name__}. No approval sent.':
                 raise kind('authenticated status exchange refused')
         raise RuntimeError('unexpected status receipt')

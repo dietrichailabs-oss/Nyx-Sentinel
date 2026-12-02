@@ -77,6 +77,33 @@ class AdapterTests(unittest.TestCase):
         api.authenticate_pipe.assert_called_once_with(123, SID)
         api.CloseHandle.assert_called_once_with(123)
 
+    def test_client_access_refusal_phase_and_cleanup(self):
+        for operation, error, opened in (
+                ('checked_handle', winpipe.PipeOpenPermissionError, False),
+                ('authenticate_pipe', winpipe.PipeAclPermissionError, True),
+                ('check', winpipe.PipeModePermissionError, True)):
+            api = self.api()
+            getattr(api, operation).side_effect = PermissionError('private diagnostic')
+            with self.subTest(operation=operation), patch.object(winpipe, '_Api', return_value=api):
+                with self.assertRaises(error) as failure:
+                    with winpipe.connect(SID): self.fail('refused stream exposed')
+                self.assertNotIn('private diagnostic', str(failure.exception))
+                if opened:
+                    api.CloseHandle.assert_called_once_with(123)
+                else:
+                    api.CloseHandle.assert_not_called()
+                api.WriteFile.assert_not_called()
+
+    def test_stream_access_refusal_phase(self):
+        api = self.api()
+        api.ReadFile.return_value = False
+        api.check.side_effect = PermissionError('private diagnostic')
+        stream = winpipe._Stream(api, 123, winpipe._deadline(1))
+        with patch.object(C, 'get_last_error', return_value=5, create=True), \
+             patch.object(C, 'WinError', return_value=PermissionError('private diagnostic'), create=True):
+            with self.assertRaises(winpipe.PipeReadPermissionError): stream.recv(1)
+        with self.assertRaises(winpipe.PipeWritePermissionError): stream.sendall(b'x')
+
     def test_wrong_client_never_opens(self):
         api = self.api(); api.process_sid.return_value = OTHER
         with patch.object(winpipe, '_Api', return_value=api), self.assertRaises(AdmissionError):
