@@ -35,7 +35,12 @@ allows only generated Inno uninstaller files, runs the installed frozen desktop
 smoke, and verifies per-user uninstall and absence of the install directory and
 registrations. See the separate installer-lifecycle receipt; a compile receipt
 alone is not an install PASS. No installer is distributed.
-This is not SCM installation, signed distribution or physical Windows acceptance.
+This installer is not a service installer, signed distribution or physical Windows acceptance.
+Separately, the hosted engineering workflow registers a unique manual-start
+LocalSystem SCM fixture in protected storage, executes two authenticated status-only
+GUI exchanges, requests SCM STOP on an idle native listener, and requires process,
+pipe, service registration and payload removal. This synthetic fixture is not a
+production service installer or recovery qualification; no firewall activation.
 
 ## Native acceptance (NOT RUN in M0.14)
 

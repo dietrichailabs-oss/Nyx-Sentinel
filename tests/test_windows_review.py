@@ -15,6 +15,31 @@ OTHER = 'S-1-5-21-123-456-789-1002'
 ACL = [(0, 0, winpipe.SYSTEM_ACCESS, winpipe.SYSTEM_SID), (0, 0, winpipe.CLIENT_ACCESS, SID)]
 
 
+class ScmAdapterTests(unittest.TestCase):
+    def test_scm_status_fields_and_exit_categories(self):
+        from nyx_sentinel import windows_scm as scm
+        self.assertEqual(scm.status_fields(scm.RUNNING), (16, 4, 1, 0, 0, 0, 0))
+        self.assertEqual(scm.status_fields(scm.START_PENDING), (16, 2, 0, 0, 0, 1, 10000))
+        self.assertEqual(scm.status_fields(scm.STOP_PENDING), (16, 3, 0, 0, 0, 1, 10000))
+        self.assertEqual(scm.status_fields(scm.STOPPED, 12), (16, 1, 0, 1066, 12, 0, 0))
+        for state, code in ((9, 0), (scm.RUNNING, 2), (scm.STOPPED, 256), (scm.STOPPED, True)):
+            with self.assertRaises(ValueError):
+                scm.status_fields(state, code)
+
+    def test_scm_adapter_rejects_nonfixture_names(self):
+        from nyx_sentinel import windows_scm as scm
+        with patch.object(scm.sys, 'platform', 'win32'):
+            for name in ('Spooler', 'NyxSentinelStatusFixture_', 'NyxSentinelStatusFixture_' + 'a'*32 + ' '):
+                with self.assertRaises(ValueError):
+                    scm.run_status_service(name, lambda stop: 0)
+
+    def test_scm_adapter_refuses_non_windows(self):
+        from nyx_sentinel import windows_scm as scm
+        with patch.object(scm.sys, 'platform', 'linux'):
+            with self.assertRaises(ValueError):
+                scm.run_status_service('NyxSentinelStatusFixture_' + 'a'*32, lambda stop: 0)
+
+
 class PolicyTests(unittest.TestCase):
     def test_canonical_sid(self):
         for sid in (SID, 'S-1-12-1-4294967295-0-3-4'):

@@ -17,11 +17,23 @@ $parent = [Environment]::GetFolderPath('ProgramFiles')
 if ((Get-Item -LiteralPath $parent).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unsafe fixture parent' }
 $name = 'NyxSentinelStatusFixture_' + [Guid]::NewGuid().ToString('N')
 $stage = Join-Path $parent $name
-$taskRegistered = $false
+$serviceRegistered = $false
+$serviceProcess = $null
 $stageCreated = $false
 $phase = 'stage'
 $passed = $false
 $serverCategory = 'NOT_OBSERVED'
+# Native readiness check never opens a client handle or consumes a session.
+Add-Type -TypeDefinition @'
+using System.Runtime.InteropServices;
+public static class SentinelScmPipeProbe {
+    [DllImport("kernel32.dll", CharSet=CharSet.Unicode, SetLastError=true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    public static extern bool WaitNamedPipe(string name, uint timeout);
+}
+'@
+$pipe = '\\.\pipe\DietrichAI.NyxSentinel.Review.v1'
+function FixtureService { Get-CimInstance Win32_Service -Filter "Name='$name'" }
 function Lock-FixtureItem($item) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Fixture reparse point refused' }
     if ($item.PSIsContainer) { $acl = [Security.AccessControl.DirectorySecurity]::new(); $sddl = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)' }
@@ -43,7 +55,7 @@ function Inventory($root) {
     return ($result | ConvertTo-Json -Compress)
 }
 try {
-    if ((Test-Path -LiteralPath $stage) -or (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue)) { throw 'Fixture collision' }
+    if ((Test-Path -LiteralPath $stage) -or (FixtureService)) { throw 'Fixture collision' }
     $before = Inventory $source
     New-Item -ItemType Directory -Path $stage | Out-Null
     $stageCreated = $true
@@ -53,51 +65,76 @@ try {
     if ((Inventory $stage) -ne $before) { throw 'Fixture hash mismatch' }
     $exe = Join-Path $stage 'NyxSentinelStatusFixture.exe'
     $hash = (Get-FileHash -LiteralPath $exe -Algorithm SHA256).Hash
-    $phase = 'task'
-    # Manual one-shot task, no trigger, fixed protected executable, synthetic plan,
-    # no elevation of the desktop and no changes to any firewall.
-    $action = New-ScheduledTaskAction -Execute $exe -Argument $sid -WorkingDirectory $stage
-    $principal = New-ScheduledTaskPrincipal -UserId 'SYSTEM' -LogonType ServiceAccount -RunLevel Highest
-    $settings = New-ScheduledTaskSettingsSet -ExecutionTimeLimit (New-TimeSpan -Minutes 2) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
-    Register-ScheduledTask -TaskName $name -Action $action -Principal $principal -Settings $settings | Out-Null
-    $taskRegistered = $true
-    Start-ScheduledTask -TaskName $name
+    $phase = 'scm_registration'
+    # Unique manual own-process LocalSystem service, never installed on a
+    # non-hosted runner; no firewall, recovery restart or boot-start action.
+    $binaryPath = '"' + $exe + '" --scm ' + $name + ' ' + $sid
+    New-Service -Name $name -BinaryPathName $binaryPath -StartupType Manual | Out-Null
+    $serviceRegistered = $true
+    $cfg = FixtureService
+    if (-not $cfg -or $cfg.StartName -ne 'LocalSystem' -or $cfg.StartMode -ne 'Manual' -or $cfg.ServiceType -ne 'Own Process' -or $cfg.PathName -cne $binaryPath) { throw 'SCM configuration refused' }
+    $phase = 'scm_start'
+    & sc.exe start $name | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'SCM start refused' }
+    $end = [DateTime]::UtcNow.AddSeconds(15)
+    do {
+        $cfg = FixtureService
+        if ($cfg.State -eq 'Running') { break }
+        if ($cfg.State -eq 'Stopped') { throw 'SCM startup failed' }
+        Start-Sleep -Milliseconds 100
+    } while ([DateTime]::UtcNow -lt $end)
+    if ($cfg.State -ne 'Running' -or $cfg.ProcessId -le 0) { throw 'SCM running unconfirmed' }
+    $serviceProcess = Get-Process -Id $cfg.ProcessId
     $phase = 'restricted_client'
     & "$PSScriptRoot\windows_desktop_smoke.ps1" -Exe $DesktopExe -Scratch $Scratch -Evidence $ClientEvidence -NativeStatus
     & "$PSScriptRoot\windows_desktop_smoke.ps1" -Exe $DesktopExe -Scratch "$Scratch-repeat" -Evidence "$ClientEvidence.repeat.json" -NativeStatus
-    $phase = 'server_exit'
+    $phase = 'scm_stop'
+    # Wait until the third actual idle listener is available before SCM STOP.
+    $end = [DateTime]::UtcNow.AddSeconds(5)
+    $available = $false
+    do {
+        $available = [SentinelScmPipeProbe]::WaitNamedPipe($pipe,50)
+        if ($available) { break }
+        Start-Sleep -Milliseconds 50
+    } while ([DateTime]::UtcNow -lt $end)
+    if (-not $available) { throw 'Idle listener not available' }
+    & sc.exe stop $name | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw 'SCM stop refused' }
     $end = [DateTime]::UtcNow.AddSeconds(10)
     do {
-        $state = (Get-ScheduledTask -TaskName $name).State
-        if ($state -ne 'Running' -and $state -ne 'Queued') { break }
+        $cfg = FixtureService
+        if ($cfg.State -eq 'Stopped') { break }
         Start-Sleep -Milliseconds 100
     } while ([DateTime]::UtcNow -lt $end)
-    if ($state -ne 'Ready' -or (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult -ne 0) { throw 'Fixture server completion refused' }
+    if ($cfg.State -ne 'Stopped' -or $cfg.ExitCode -ne 0 -or $cfg.ServiceSpecificExitCode -ne 0 -or -not $serviceProcess.WaitForExit(5000)) { throw 'SCM worker completion refused' }
+    if ([SentinelScmPipeProbe]::WaitNamedPipe($pipe,50) -or [Runtime.InteropServices.Marshal]::GetLastWin32Error() -ne 2) { throw 'SCM pipe cleanup unconfirmed' }
     if ((Inventory $stage) -ne $before) { throw 'Fixture payload changed' }
     $passed = $true
 } finally {
-    # Never leave a registered task or privileged fixture on a runner.
-    if ($taskRegistered) {
-        # Sample only a completed task before stopping it; never print arbitrary
-        # exit values, command lines, account identifiers or paths.
-        if ((Get-ScheduledTask -TaskName $name).State -eq 'Ready') {
-            $code = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
-            $serverCategory = switch ($code) {
-                0 {'PASS'} 2 {'FixtureGuard'} 10 {'IdentityRefused'} 11 {'PlanRefused'}
-                12 {'AdmissionError'} 13 {'TimeoutError'} 14 {'PermissionError'}
-                15 {'OSError'} 16 {'UnexpectedError'} default {'OtherExit'}
-            }
-        } else { $serverCategory = 'NOT_COMPLETED' }
-        if ((Get-ScheduledTask -TaskName $name).State -in @('Running','Queued')) {
-            Stop-ScheduledTask -TaskName $name
-            $end = [DateTime]::UtcNow.AddSeconds(10)
-            while ((Get-ScheduledTask -TaskName $name).State -in @('Running','Queued')) {
-                if ([DateTime]::UtcNow -ge $end) { throw 'Fixture process cleanup unconfirmed' }
+    # Remove only the uniquely named fixture; never remove a running payload.
+    if ($serviceRegistered) {
+        $cfg = FixtureService
+        if ($cfg.State -eq 'Stopped') {
+            $serverCategory = if ($cfg.ExitCode -eq 0) { 'PASS' } else { 'ServiceExitRefused' }
+        } else {
+            $serverCategory = 'NOT_COMPLETED'
+            & sc.exe stop $name | Out-Null
+            $end = [DateTime]::UtcNow.AddSeconds(15)
+            do {
+                $cfg = FixtureService
+                if ($cfg.State -eq 'Stopped') { break }
                 Start-Sleep -Milliseconds 100
-            }
+            } while ([DateTime]::UtcNow -lt $end)
+            if ($cfg.State -ne 'Stopped') { throw 'Fixture service cleanup unconfirmed' }
         }
-        Unregister-ScheduledTask -TaskName $name -Confirm:$false
-        if (Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue) { throw 'Fixture task cleanup unconfirmed' }
+        if ($serviceProcess -and -not $serviceProcess.WaitForExit(5000)) { throw 'Fixture process cleanup unconfirmed' }
+        & sc.exe delete $name | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw 'Fixture service deletion refused' }
+        $end = [DateTime]::UtcNow.AddSeconds(10)
+        while ((FixtureService) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) {
+            if ([DateTime]::UtcNow -ge $end) { throw 'Fixture service deletion unconfirmed' }
+            Start-Sleep -Milliseconds 100
+        }
     }
     if ($stageCreated) {
         Remove-Item -LiteralPath $stage -Recurse -Force
@@ -108,5 +145,5 @@ try {
         Write-Output "Hosted status fixture diagnostic: phase=$phase; exception_type=$serverCategory"
     }
 }
-[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $before);server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=2;idle_cooperative_stop='PASS';task_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
-Write-Output 'Hosted SYSTEM status-only fixture: two restricted GUI exchanges and idle cooperative stop PASS; task and payload removed; firewall NOT RUN'
+[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $before);server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=2;idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
+Write-Output 'Hosted SCM SYSTEM status-only fixture: two restricted GUI exchanges, SCM idle stop and service deletion PASS; payload removed; firewall NOT RUN'
