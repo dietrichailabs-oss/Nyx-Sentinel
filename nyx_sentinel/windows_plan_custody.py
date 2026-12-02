@@ -126,6 +126,8 @@ class _FileApi(winpipe._Api):
 
 
 def load_protected_plan(root, approved_digest):
+    if type(approved_digest) is not str or not re.fullmatch('[a-f0-9]{64}', approved_digest):
+        raise AdmissionError('explicit approved digest required')
     api = _FileApi()
     if api.process_sid() != winpipe.SYSTEM_SID:
         raise AdmissionError('trusted SYSTEM service required')
