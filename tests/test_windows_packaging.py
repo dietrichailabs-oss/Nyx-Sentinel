@@ -270,6 +270,25 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn('Wrong removal identity negative refused', smoke)
         self.assertIn('Production removal unconfirmed', smoke)
 
+    def test_status_configuration_requires_explicit_digest_and_local_identity(self):
+        from nyx_sentinel import windows_status
+        from unittest.mock import Mock
+        sid = 'S-1-5-21-1-2-3-4'
+        api = Mock()
+        api.process_sid.return_value = sid
+        with patch.object(windows_status.winpipe, '_Api', return_value=api) as native, \
+             patch.object(windows_status.winpipe, 'connect') as connect:
+            with self.assertRaises(ValueError):
+                windows_status.current_account_endpoint('invalid')
+            native.assert_not_called()
+            self.assertEqual(windows_status.current_account_endpoint('a' * 64),
+                             windows_status.WindowsStatusEndpoint(sid, 'a' * 64))
+            connect.assert_not_called()
+            api.process_sid.side_effect = OSError('private native error')
+            with self.assertRaises(OSError):
+                windows_status.current_account_endpoint('b' * 64)
+            connect.assert_not_called()
+
     def test_isolated_staged_country_import_and_planner(self):
         stage = build.stage(ROOT, self.root / 'stage')
         # Import only the staged source, not a checkout or ambient installation.
