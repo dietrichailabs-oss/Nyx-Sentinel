@@ -32,6 +32,22 @@ class ServiceEntryTests(unittest.TestCase):
         self.assertFalse(scm.valid_service_name(NAME, production=True))
         self.assertFalse(scm.valid_service_name(NAME, production=1))
 
+    def test_frozen_provisioning_preflight_never_enters_scm(self):
+        with patch.object(service.sys, 'platform', 'win32'), \
+                patch.object(service.sys, 'frozen', True, create=True), \
+                patch.object(service.sys, 'argv', ['exe', '--check-plan',
+                             'NyxSentinelStatus', SID, DIGEST]), \
+                patch.object(service, 'Path', return_value=PureWindowsPath(
+                    'C:/Program Files/NyxSentinel/NyxSentinelStatus.exe')), \
+                patch.object(service.windows_plan_custody, 'check_provisioned_plan') as check, \
+                patch.object(scm, 'run_status_service') as run:
+            self.assertEqual(service.main(production=True), 0)
+            check.assert_called_once_with(PureWindowsPath('C:/Program Files/NyxSentinel'), DIGEST)
+            self.assertEqual(service.main(production=False), 2)
+            check.side_effect = AdmissionError('refused')
+            self.assertEqual(service.main(production=True), 16)
+            run.assert_not_called()
+
     def test_bad_plan_cannot_prepare_worker(self):
         with patch.object(service.windows_plan_custody, 'load_protected_plan',
                           side_effect=AdmissionError('refused')), patch.object(service, 'run_worker') as run:

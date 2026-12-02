@@ -91,6 +91,14 @@ try {
                 & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 ('0' * 64) -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
             } catch { $refused = $_.Exception.Message -eq 'Independent receipt hash mismatch' }
             if (-not $refused -or (Test-Path -LiteralPath $stage) -or (FixtureService)) { throw 'Wrong receipt pin negative refused' }
+            $refused = $false
+            $wrongPlanDigest = if ($digest -ceq ('0' * 64)) { '1' * 64 } else { '0' * 64 }
+            try {
+                & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $wrongPlanDigest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
+            } catch { $refused = $_.Exception.Message -eq 'Provisioning approved plan preflight refused' }
+            if (-not $refused -or (Test-Path -LiteralPath $stage) -or (FixtureService) -or
+                (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Wrong plan preflight rollback unconfirmed' }
+            Write-Output 'Production provisioning: wrong semantic plan digest refused before SCM registration; protected staging rolled back PASS'
             & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
             $stageCreated = $true
             $serviceRegistered = $true

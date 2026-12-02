@@ -173,6 +173,17 @@ try {
         throw 'Plan copy mismatch'
     }
     $exe = Join-Path $stage 'NyxSentinelStatus.exe'
+    # Validate semantic approval using the exact frozen production decoder, as
+    # administrator, before creating any SCM entry. No listener or WFP operation.
+    $check = Start-Process -FilePath $exe -ArgumentList @('--check-plan',$name,$ClientSid,$ApprovedDigest) -WorkingDirectory $stage -PassThru
+    try {
+        if (-not $check.WaitForExit(15000)) {
+            $check.Kill()
+            if (-not $check.WaitForExit(5000)) { throw 'Provisioning preflight cleanup unconfirmed' }
+            throw 'Provisioning plan preflight timed out'
+        }
+        if ($check.ExitCode -ne 0) { throw 'Provisioning approved plan preflight refused' }
+    } finally { $check.Dispose() }
     $binaryPath = '"' + $exe + '" --scm ' + $name + ' ' + $ClientSid + ' ' + $ApprovedDigest
     New-Service -Name $name -BinaryPathName $binaryPath -StartupType Manual | Out-Null
     $registered = $true

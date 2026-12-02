@@ -58,13 +58,19 @@ def run_worker(plan, sid, stop):
 
 def main(*, production=True):
     if (sys.platform != 'win32' or not getattr(sys, 'frozen', False)
-            or len(sys.argv) != 5 or sys.argv[1] != '--scm'):
+            or len(sys.argv) != 5 or sys.argv[1] not in ('--scm', '--check-plan')):
         return 2
     try:
-        if winpipe._Api().process_sid() != winpipe.SYSTEM_SID:
-            return 10
         executable = Path(sys.executable)
         name, sid, digest = sys.argv[2:]
+        if sys.argv[1] == '--check-plan':
+            if not production:
+                return 2
+            validate_entry(name, executable, sid, digest, production=True)
+            windows_plan_custody.check_provisioned_plan(executable.parent, digest)
+            return 0
+        if winpipe._Api().process_sid() != winpipe.SYSTEM_SID:
+            return 10
         sid = validate_entry(name, executable, sid, digest, production=production)
         return windows_scm.run_status_service(
             name, lambda: prepare_worker(executable.parent, sid, digest), production=production)

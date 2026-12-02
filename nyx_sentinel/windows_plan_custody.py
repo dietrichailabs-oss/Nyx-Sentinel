@@ -126,11 +126,25 @@ class _FileApi(winpipe._Api):
 
 
 def load_protected_plan(root, approved_digest):
-    if type(approved_digest) is not str or not re.fullmatch('[a-f0-9]{64}', approved_digest):
-        raise AdmissionError('explicit approved digest required')
     api = _FileApi()
     if api.process_sid() != winpipe.SYSTEM_SID:
         raise AdmissionError('trusted SYSTEM service required')
+    return _read_protected_plan(api, root, approved_digest)
+
+
+def check_provisioned_plan(root, approved_digest):
+    """Administrator-only, read-only preflight; never starts the service."""
+    admin = C.WinDLL('shell32', use_last_error=True).IsUserAnAdmin
+    admin.argtypes = []
+    admin.restype = W.BOOL
+    if not admin() or Path(root).name != 'NyxSentinel':
+        raise AdmissionError('production provisioning administrator required')
+    return _read_protected_plan(_FileApi(), root, approved_digest)
+
+
+def _read_protected_plan(api, root, approved_digest):
+    if type(approved_digest) is not str or not re.fullmatch('[a-f0-9]{64}', approved_digest):
+        raise AdmissionError('explicit approved digest required')
     parent = api.program_files()
     root = Path(root)
     if root.parent != parent or not re.fullmatch(r'NyxSentinel(?:StatusFixture_[0-9a-f]{32})?', root.name):
