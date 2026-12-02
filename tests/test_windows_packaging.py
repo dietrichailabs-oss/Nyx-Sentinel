@@ -51,6 +51,32 @@ class WindowsStagingTests(unittest.TestCase):
         second = build.stage(ROOT, self.root / 'second')
         self.assertEqual(build.inventory(first), build.inventory(second))
 
+    def test_installer_bundle_bound_to_tested_payload(self):
+        bundle = self.root / 'bundle'
+        bundle.mkdir()
+        (bundle / 'app.exe').write_bytes(b'tested executable')
+        tested = build.inventory(bundle)
+        license_file = self.root / 'license'
+        readme = self.root / 'readme'
+        license_file.write_bytes(b'license')
+        readme.write_bytes(b'readme')
+        (bundle / 'LICENSE').write_bytes(license_file.read_bytes())
+        (bundle / 'README.txt').write_bytes(readme.read_bytes())
+        self.assertEqual(build.verify_installer_bundle(bundle, tested, license_file, readme),
+                         build.inventory(bundle))
+        for name in ('app.exe', 'README.txt'):
+            item = bundle / name
+            original = item.read_bytes()
+            item.write_bytes(b'changed')
+            with self.assertRaisesRegex(ValueError, 'differs from tested'):
+                build.verify_installer_bundle(bundle, tested, license_file, readme)
+            item.write_bytes(original)
+        (bundle / 'extra.dll').write_bytes(b'unexpected')
+        with self.assertRaisesRegex(ValueError, 'differs from tested'):
+            build.verify_installer_bundle(bundle, tested, license_file, readme)
+        with self.assertRaisesRegex(ValueError, 'invalid tested'):
+            build.verify_installer_bundle(bundle, {}, license_file, readme)
+
     def test_existing_stage_not_overwritten(self):
         dest = self.root / 'stage'
         dest.mkdir()

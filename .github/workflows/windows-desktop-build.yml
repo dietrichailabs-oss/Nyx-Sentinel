@@ -94,6 +94,12 @@ jobs:
           $app = "$stage\bundle\NyxSentinelPreview"
           Copy-Item -LiteralPath "$stage\LICENSE" -Destination "$app\LICENSE"
           Copy-Item -LiteralPath "$stage\INSTALL.md" -Destination "$app\README.txt"
+          $py = "$root\venv\Scripts\python.exe"
+          # Bind the compiler input to the exact earlier restricted-runtime inventory,
+          # allowing only the two explicitly added distribution text files.
+          $verifyBundle = "import runpy,sys,json; from pathlib import Path; m=runpy.run_path(sys.argv[1]); tested=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8-sig'))['files']; m['verify_installer_bundle'](Path(sys.argv[2]),tested,Path(sys.argv[4]),Path(sys.argv[5]))"
+          & $py -I -c $verifyBundle packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json" "$stage/LICENSE" "$stage/INSTALL.md"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Hosted preview lifecycle only. The distribution build still requires reviewed
           # third-party notices, signing, and independent native acceptance.
           Push-Location $stage
@@ -131,6 +137,14 @@ jobs:
           } | ConvertTo-Json | Set-Content "$root\evidence\installer-compile.json"
           $py = "$root\venv\Scripts\python.exe"
           & ./tools/windows_desktop_smoke.ps1 -Exe "$app\NyxSentinelPreview.exe" -Scratch "$root/installer-smoke-scratch" -Evidence "$root/evidence/installed-desktop-smoke.json" -Installer $installer.FullName -InventoryPython $py -LifecycleEvidence "$root/evidence/installer-lifecycle.json"
+          # Require the installer execution receipt to refer to the exact compiled
+          # artifact, then confirm the original tested payload still matches.
+          $compileReceipt = Get-Content "$root/evidence/installer-compile.json" -Raw | ConvertFrom-Json
+          $runtimeReceipt = Get-Content "$root/evidence/installer-lifecycle.json" -Raw | ConvertFrom-Json
+          if ($runtimeReceipt.status -ne 'PASS' -or $runtimeReceipt.source_commit -cne $env:GITHUB_SHA -or $compileReceipt.source_commit -cne $env:GITHUB_SHA -or $runtimeReceipt.installer_sha256 -cne $compileReceipt.installer_sha256 -or (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash -cne $compileReceipt.installer_sha256) { throw 'Installer compile/runtime identity mismatch' }
+          & $py -I -c $verifyBundle packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json" "$stage/LICENSE" "$stage/INSTALL.md"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Write-Output 'Tested bundle and exact compiled installer identity bound across installation PASS'
           # No installer or bundle binary is retained in the CI artifact.
           Remove-Item -LiteralPath $installer.FullName -Force
           if (Test-Path -LiteralPath $installer.FullName) { throw 'Installer disposal unconfirmed' }

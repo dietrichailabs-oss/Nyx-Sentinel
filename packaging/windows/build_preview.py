@@ -66,6 +66,23 @@ def digest(p):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
+def verify_installer_bundle(root, tested, license_file, readme_file):
+    """Bind the preview installer payload to the exact previously tested bundle.
+
+    Only the two documented distribution text files may be added after smoke.
+    Never accept a newly measured executable/dependency inventory as the baseline.
+    """
+    if type(tested) is not dict or not tested or {'LICENSE', 'README.txt'} & tested.keys():
+        raise ValueError('invalid tested bundle inventory')
+    for item in (license_file, readme_file):
+        if not stat.S_ISREG(plain_stat(item).st_mode):
+            raise ValueError('expected plain distribution text file')
+    expected = {**tested, 'LICENSE': digest(license_file), 'README.txt': digest(readme_file)}
+    if inventory(root) != expected:
+        raise ValueError('installer bundle differs from tested payload')
+    return expected
+
+
 def version(source):
     v = tomllib.loads((source / 'pyproject.toml').read_text(encoding='utf-8'))['project']['version']
     if not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+', v):
