@@ -114,7 +114,9 @@ def verify_pipe_open_attribute_requirement(sid):
         api.check(api.ConvertStringSecurityDescriptorToSecurityDescriptorW(initial, 1, c.byref(sd), None))
         try:
             sa = winpipe._SecurityAttributes(c.sizeof(winpipe._SecurityAttributes), sd, False)
-            server = api.checked_handle(api.CreateNamedPipeW(winpipe.PIPE_NAME, 0x80003, 0x9, 1,
+            # WRITE_DAC belongs only to the disposable test creator handle,
+            # never the client mask or production pipe open mode.
+            server = api.checked_handle(api.CreateNamedPipeW(winpipe.PIPE_NAME, 0xC0003, 0x9, 1,
                                                             8192, 8192, 0, c.byref(sa)))
         finally:
             api.LocalFree(sd)
@@ -134,6 +136,31 @@ def verify_pipe_open_attribute_requirement(sid):
                     raise c.WinError(error)
             finally:
                 api.LocalFree(sd)
+            owner, actual_acl, actual_sd = c.c_void_p(), c.c_void_p(), c.c_void_p()
+            error = api.GetSecurityInfo(server, 6, 5, c.byref(owner), None,
+                                        c.byref(actual_acl), None, c.byref(actual_sd))
+            if error:
+                raise c.WinError(error)
+            try:
+                control, rev = w.WORD(), w.DWORD()
+                api.check(api.GetSecurityDescriptorControl(actual_sd, c.byref(control), c.byref(rev)))
+                size = winpipe._AclSize()
+                api.check(api.GetAclInformation(actual_acl, c.byref(size), c.sizeof(size), 2))
+                if (api.sid_text(owner) != sid or (control.value & 0x1004) != 0x1004
+                        or size.count != 2):
+                    raise RuntimeError('fixture ACL readback refused')
+                actual = []
+                for i in range(size.count):
+                    ptr = c.c_void_p()
+                    api.check(api.GetAce(actual_acl, i, c.byref(ptr)))
+                    header = c.string_at(ptr, 8)
+                    if header[:2] != b'\x00\x00' or int.from_bytes(header[2:4], 'little') < 16:
+                        raise RuntimeError('fixture ACE readback refused')
+                    actual.append((int.from_bytes(header[4:8], 'little'), api.sid_text(ptr.value + 8)))
+                if actual != [(winpipe.SYSTEM_ACCESS, winpipe.SYSTEM_SID), (mask, sid)]:
+                    raise RuntimeError('fixture access readback refused')
+            finally:
+                api.LocalFree(actual_sd)
             # Hold the CreateFile request constant across both cases. This
             # measures the Win32 implicit attribute access, not an ACL fallback.
             client = api.CreateFileW(winpipe.PIPE_NAME, old_access, 0, None, 3, 0x110000, None)
