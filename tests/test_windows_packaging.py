@@ -228,7 +228,8 @@ class WindowsStagingTests(unittest.TestCase):
 
     def test_status_build_exact_clean_commit_and_separate_receipt(self):
         commit = 'a' * 40
-        dest = self.root / 'status'
+        # The builder canonicalizes the destination; Windows temp paths may use 8.3 aliases.
+        dest = (self.root / 'status').resolve()
         def fake_build(command, **kwargs):
             self.assertIn('NyxSentinelStatus', command)
             self.assertIn('--onedir', command)
