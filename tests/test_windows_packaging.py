@@ -121,10 +121,13 @@ class WindowsStagingTests(unittest.TestCase):
         excluded = next(ast.literal_eval(n.value) for n in tree.body
                         if isinstance(n, ast.Assign) and any(
                             isinstance(t, ast.Name) and t.id == 'excluded' for t in n.targets))
-        for name in ('winpipe', 'windows_review', 'review_service', 'review_client', 'lab_control'):
+        for name in ('windows_review', 'review_service', 'review_client', 'lab_control', 'service_admission'):
             self.assertIn('nyx_sentinel.' + name, excluded)
         self.assertNotIn('nyx_sentinel.enforcement', excluded)
         self.assertIn('enforcement', build.MODULES)
+        for name in ('review_wire', 'winpipe', 'windows_status'):
+            self.assertIn(name, build.MODULES)
+            self.assertNotIn('nyx_sentinel.' + name, excluded)
 
     def test_isolated_staged_country_import_and_planner(self):
         stage = build.stage(ROOT, self.root / 'stage')

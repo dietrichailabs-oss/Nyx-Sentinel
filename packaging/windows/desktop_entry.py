@@ -1,4 +1,4 @@
-"""Frozen Windows monitor-only desktop entry. No command/IPC activation path."""
+"""Frozen Windows monitor-only desktop entry. Explicit status-only IPC; no activation."""
 import sys
 import os
 
@@ -67,9 +67,9 @@ def offline_smoke():
         phase = 'imports'
         import tkinter as tk
         import psutil
-        from nyx_sentinel import country, enforcement, gui, monitor, window_chrome
+        from nyx_sentinel import country, enforcement, gui, monitor, window_chrome, windows_status, review_wire, winpipe
         base = Path(sys._MEIPASS).resolve(strict=True)
-        for mod in (country, enforcement, gui, monitor, window_chrome, psutil):
+        for mod in (country, enforcement, gui, monitor, window_chrome, windows_status, review_wire, winpipe, psutil):
             if not Path(mod.__file__).resolve().is_relative_to(base):
                 raise RuntimeError('import escaped frozen bundle')
         phase = 'tk_root'
@@ -83,6 +83,22 @@ def offline_smoke():
             dashboard.active = False
             root.update_idletasks()  # never dispatch scheduled monitor polls
             verify_dashboard_widgets(root, dashboard)
+            dashboard._navigate('about')
+            if dashboard.review_button.cget('state') != 'disabled':
+                raise RuntimeError('default status must be disabled')
+            phase = 'status_transport'
+            # Real native token identity refusal, before opening any named pipe.
+            actual_sid = winpipe._Api().process_sid()
+            wrong_sid = 'S-1-5-21-1-2-3-4' if actual_sid != 'S-1-5-21-1-2-3-4' else 'S-1-5-21-1-2-3-5'
+            dashboard.review_endpoint = windows_status.WindowsStatusEndpoint(wrong_sid, 'a'*64)
+            dashboard._navigate('overview')
+            dashboard._navigate('about')
+            if dashboard.review_button.cget('state') != 'normal':
+                raise RuntimeError('explicit status option unavailable')
+            dashboard._inspect_review_service()
+            receipt = dashboard.review_queue.get(timeout=3)
+            if receipt != 'Service inspection refused or unavailable: AdmissionError. No approval sent.':
+                raise RuntimeError('unexpected wrong-account result')
             phase = 'dashboard_exit'
             dashboard.exit()
         except BaseException:
@@ -102,7 +118,9 @@ def offline_smoke():
         with report.open('x', encoding='utf-8') as stream:
             json.dump({'status':'PASS','token_elevated':False,'frozen':True,
                        'widgets':'constructed and destroyed','planner':'PASS',
-                       'monitor_poll':'NOT RUN','firewall':'NOT RUN','release':'BLOCKED'}, stream)
+                       'monitor_poll':'NOT RUN','firewall':'NOT RUN','release':'BLOCKED',
+                       'status_default':'DISABLED','status_wrong_account':'REFUSED',
+                       'status_authenticated_exchange':'NOT RUN'}, stream)
         return 0
     except Exception as exc:
         # Only a fixed stage and exception class, never messages, paths or private data.
@@ -119,8 +137,9 @@ def offline_smoke():
 def main():
     if sys.platform == 'win32' and sys.argv[1:] == ['--offline-smoke']:
         return offline_smoke()
-    if sys.platform != 'win32' or sys.argv[1:]:
-        error('Windows desktop preview only; launch without arguments.')
+    args = sys.argv[1:]
+    if sys.platform != 'win32' or (args and not (len(args) == 3 and args[0] == '--review-status')):
+        error('Windows preview: launch without arguments or explicitly supply --review-status SID SHA256.')
         return 2
     try:
         if elevated():
@@ -131,7 +150,11 @@ def main():
         return 2
     try:
         from nyx_sentinel.gui import launch
-        launch()
+        if args:
+            from nyx_sentinel.windows_status import WindowsStatusEndpoint
+            launch(review_endpoint=WindowsStatusEndpoint(args[1], args[2]))
+        else:
+            launch()
     except Exception:
         # Do not expose local connection data or user paths in the error dialog.
         error('Desktop startup failed. See the engineering acceptance instructions.')

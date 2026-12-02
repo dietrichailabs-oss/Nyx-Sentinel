@@ -13,7 +13,7 @@ SOURCE = Path(__file__).resolve().parents[3]
 LOCAL = Path(__file__).resolve().parent
 PACKAGE = 'nyx-sentinel-review-preview'
 MODULES = ('__init__', 'enforcement', 'lab_control', 'policy', 'ranges',
-           'review_broker', 'review_service', 'service_admission')
+           'review_broker', 'review_service', 'service_admission', 'review_wire')
 
 
 def copy(src, dest):

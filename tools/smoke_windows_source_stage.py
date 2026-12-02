@@ -29,7 +29,7 @@ from nyx_sentinel.gui import Dashboard, NAV
 from nyx_sentinel.monitor import collect_connections
 assert __version__ == sys.argv[2]
 assert Path(sys.modules['nyx_sentinel'].__file__).is_relative_to(Path(sys.argv[1]))
-for name in ('review_client', 'review_service', 'winpipe', 'enforcement', 'lab_control', '__main__'):
+for name in ('review_client', 'review_service', 'windows_review', 'service_admission', 'lab_control', '__main__'):
     assert importlib.util.find_spec('nyx_sentinel.' + name) is None, name
 r = tk.Tk(); d = Dashboard(r)
 assert d._app_icon is not None
@@ -46,7 +46,7 @@ try:
 except RuntimeError as e:
     assert 'OS denied' in str(e), e
 r.update(); d.exit()
-print('PASS: 12 staged GUI view/theme combinations, absent service modules, disabled review, history off, passive monitor and clean exit')
+print('PASS: 12 staged GUI view/theme combinations, absent service entrypoints, disabled review, history off, passive monitor and clean exit')
 '''
         env = {**os.environ, 'HOME': str(home), 'XDG_DATA_HOME': str(home / 'data'), 'XDG_CONFIG_HOME': str(home / 'config')}
         result = subprocess.run(['xvfb-run', '-a', sys.executable, '-I', '-c', code, str(stage), VERSION],

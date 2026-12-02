@@ -12,7 +12,7 @@ import os
 import re
 import time
 from contextlib import contextmanager
-from .service_admission import AdmissionError, MAX_MESSAGE
+from .review_wire import AdmissionError, MAX_MESSAGE
 
 PIPE_NAME = r'\\.\pipe\DietrichAI.NyxSentinel.Review.v1'
 SYSTEM_SID = 'S-1-5-18'

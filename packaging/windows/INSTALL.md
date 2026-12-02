@@ -34,17 +34,20 @@ membership. Record OS build, architecture, Python/tool versions, exact installer
 SHA-256, Authenticode status, and screenshots/logs with synthetic data only.
 
 1. Verify PE architecture and embedded `asInvoker` manifest of the app; inspect
-   bundled application-module list using PyInstaller archive viewer. No CLI,
-   WFP helper, service, named-pipe trial, policy activation or lifecycle simulator
-   should be bundled. Confirm the installer uses per-user paths and does not
+   bundled application-module list using PyInstaller archive viewer. No WFP helper, service entrypoint, policy activation or lifecycle simulator
+   should be bundled. The shared named-pipe adapter and status-only client are
+   included for explicitly configured inactive status inspection. Confirm the installer uses per-user paths and does not
    request elevation, register a service, modify firewall or autostart entries.
 2. Install, launch from Start menu, and verify asset display, live observations,
    offline list import, staged country indicators, history off by default,
    explicit history enable/disable, clean exit, and all six views in both themes.
    Check title bar, minimize/maximize, Snap and supported DWM colors. Record
-   access-denied/partial socket data honestly. Service inspection must remain
-   disabled. Verify no unexpected network traffic; country refresh only on click.
-3. Launch with arbitrary arguments (should refuse) and explicitly test elevated
+   access-denied/partial socket data honestly. Service inspection must remain disabled on ordinary launch. Verify no unexpected network traffic; country refresh only on click.
+3. Launch with arbitrary arguments (should refuse), except explicit
+   `--review-status SID SHA256` (independently supplied account and policy digest;
+   no connection until the About & safety inspection button is clicked). A wrong
+   SID, unavailable or unauthenticated pipe, or wrong digest must refuse without
+   fallback. The positive SYSTEM-owned service exchange is not yet qualified. Launch and explicitly test elevated
    invocation only on the isolated host (should refuse before GUI initialization).
    Do not elevate during normal install or use.
 4. Uninstall via Settings/Apps or the registered uninstaller while the app is

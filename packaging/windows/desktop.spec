@@ -5,7 +5,7 @@ assets = root / 'nyx_sentinel' / 'assets'
 excluded = ['nyx_sentinel.__main__',
             'nyx_sentinel.lab_control', 'nyx_sentinel.review_broker',
             'nyx_sentinel.review_client', 'nyx_sentinel.review_service',
-            'nyx_sentinel.service_admission', 'nyx_sentinel.winpipe',
+            'nyx_sentinel.service_admission',
             'nyx_sentinel.windows_review', 'nyx_sentinel.lifecycle_sim',
             'nyx_sentinel.async_lifecycle_sim']
 a = Analysis([str(root / 'desktop_entry.py')], pathex=[str(root)],
@@ -19,7 +19,8 @@ for name, source, kind in a.pure:
     if name == 'nyx_sentinel' or name.startswith('nyx_sentinel.'):
         if name not in allowed_names or not Path(source).resolve().is_relative_to(root.resolve()):
             raise RuntimeError('Unexpected application module: ' + name)
-required = {'nyx_sentinel.country', 'nyx_sentinel.enforcement', 'nyx_sentinel.gui'}
+required = {'nyx_sentinel.country', 'nyx_sentinel.enforcement', 'nyx_sentinel.gui',
+            'nyx_sentinel.windows_status', 'nyx_sentinel.review_wire', 'nyx_sentinel.winpipe'}
 if not required.issubset({name for name, source, kind in a.pure}):
     raise RuntimeError('Required monitor-only desktop import missing from bundle analysis')
 pyz = PYZ(a.pure)

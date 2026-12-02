@@ -17,7 +17,7 @@ import tomllib
 SOURCE = Path(__file__).resolve().parents[2]
 PACKAGE = 'nyx-sentinel-native-lab'
 APP = ('__init__', 'enforcement', 'lab_control', 'policy', 'ranges',
-       'review_broker', 'review_client', 'review_service', 'service_admission',
+       'review_broker', 'review_client', 'review_service', 'service_admission', 'review_wire',
        'native_lab_client', 'country', 'countries_data', 'linux_network_events')
 NATIVE = ('authenticated_trial', 'drop_counters', 'kernel_table_inventory',
           'lab_trial', 'table_inventory', 'traffic_lab')

@@ -9,6 +9,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
 from importlib.resources import files
+import sys
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from .countries_data import COUNTRIES
@@ -623,7 +624,7 @@ class Dashboard:
             size=10, color="muted", justify="left").pack(anchor="w", pady=(11, 0))
         review_panel = self._panel(self.main, pad=15)
         review_panel.pack(fill="x", pady=(12, 0))
-        self._tk_label(review_panel, "Local service review · Linux lab only", bold=True).pack(anchor="w")
+        self._tk_label(review_panel, "Local service status · review only", bold=True).pack(anchor="w")
         self._tk_label(review_panel, textvariable=self.review_status, size=10, color="muted",
                        wraplength=720, justify="left").pack(anchor="w", pady=(4, 4))
         self.review_button = self._button(review_panel, "Inspect inactive service", self._inspect_review_service)
@@ -641,8 +642,12 @@ class Dashboard:
         endpoint = self.review_endpoint
         def worker():
             try:
-                from .review_client import run_review_client
-                result = run_review_client(endpoint)
+                if sys.platform == 'win32':
+                    from .windows_status import inspect_status
+                    result = inspect_status(endpoint)
+                else:
+                    from .review_client import run_review_client
+                    result = run_review_client(endpoint)
                 text = (f"Authenticated inactive snapshot: {result.prefix_count:,} prefixes, "
                         f"{result.lease_seconds}s reviewed lease. SHA-256 matched. Disconnected. "
                         "No approval or firewall action performed.")

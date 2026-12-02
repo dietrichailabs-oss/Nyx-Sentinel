@@ -15,7 +15,7 @@ PACKAGE = 'nyx-sentinel-preview'
 # Explicit user-space allowlist: no native helpers, service entrypoints, or fakes.
 MODULES = ('__init__', '__main__', 'countries_data', 'country', 'enforcement',
            'feeds', 'gui', 'history', 'lab_control', 'monitor', 'observations',
-           'policy', 'ranges', 'review_broker', 'review_client', 'service_admission',
+           'policy', 'ranges', 'review_broker', 'review_client', 'service_admission', 'review_wire',
            'window_chrome', 'linux_endpoint_review', 'linux_network_events')
 ASSETS = ('sentinel_banner.png', 'sentinel_icon.ico', 'sentinel_icon.png')
 

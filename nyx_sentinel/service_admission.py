@@ -16,12 +16,9 @@ import time
 from .enforcement import validate_plan
 from .lab_control import _unique_pairs
 
-MAX_MESSAGE = 4096
+from .review_wire import AdmissionError, MAX_MESSAGE, _read_exact, read_frame, write_frame
+
 MAX_REQUESTS_PER_SESSION = 16
-
-
-class AdmissionError(ValueError):
-    pass
 
 
 def parse_request(raw: bytes) -> dict:
@@ -101,30 +98,6 @@ class ReviewSession:
         with self._lock:
             self._state = 'CANCELLED'
             self._deadline = None
-
-
-def _read_exact(sock, count):
-    data = bytearray()
-    while len(data) < count:
-        chunk = sock.recv(count - len(data))
-        if not chunk:
-            raise AdmissionError('truncated frame')
-        data.extend(chunk)
-    return bytes(data)
-
-
-def read_frame(sock):
-    length, = struct.unpack('!I', _read_exact(sock, 4))
-    if not 0 < length <= MAX_MESSAGE:
-        raise AdmissionError('invalid frame length')
-    return _read_exact(sock, length)
-
-
-def write_frame(sock, obj):
-    raw = json.dumps(obj, separators=(',', ':'), ensure_ascii=True).encode('ascii')
-    if not 0 < len(raw) <= MAX_MESSAGE:
-        raise AdmissionError('invalid response length')
-    sock.sendall(struct.pack('!I', len(raw)) + raw)
 
 
 def linux_peer_uid(sock):
