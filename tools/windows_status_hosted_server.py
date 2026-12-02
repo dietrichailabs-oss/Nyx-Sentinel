@@ -1,6 +1,9 @@
 """Non-distributable hosted fixture: synthetic status only, no service installation."""
 import sys
-from threading import Event, Timer
+import ctypes as C
+from ctypes import wintypes as W
+import time
+from threading import Event, Thread
 from ipaddress import ip_network
 
 from nyx_sentinel import enforcement, ranges, windows_review, winpipe
@@ -27,16 +30,40 @@ def main():
                                                        session_timeout=2)
         if result != (2, 'LIMIT_REACHED'):
             return 16
-        # A third idle listener must close cooperatively, not by process kill.
-        timer = Timer(0.5, stop.set)
-        timer.start()
+        # Require a real available third native pipe before signalling stop.
+        # WaitNamedPipeW does not open a client handle or send a request.
+        wait_pipe = C.WinDLL('kernel32', use_last_error=True).WaitNamedPipeW
+        wait_pipe.argtypes = [W.LPCWSTR, W.DWORD]
+        wait_pipe.restype = W.BOOL
+        outcomes = []
+        def idle_listener():
+            try:
+                outcomes.append(windows_review.serve_status_sessions(
+                    plan, client_sid=sid, max_sessions=1,
+                    stop_event=stop, accept_timeout=10))
+            except Exception:
+                outcomes.append('REFUSED')
+        worker = Thread(target=idle_listener)
+        worker.start()
+        available = False
         try:
-            result = windows_review.serve_status_sessions(plan, client_sid=sid, max_sessions=1,
-                                                           stop_event=stop, accept_timeout=10)
+            end = time.monotonic() + 5
+            while time.monotonic() < end and worker.is_alive():
+                if wait_pipe(winpipe.PIPE_NAME, 50):
+                    available = True
+                    break
+                if C.get_last_error() not in (2, 121):
+                    break
+                time.sleep(0.01)
         finally:
-            timer.cancel()
-            timer.join()
-        return 0 if result == (0, 'STOPPED') else 16
+            stop.set()
+            worker.join(12)
+        if not available or worker.is_alive() or outcomes != [(0, 'STOPPED')]:
+            return 16
+        # The same exact name must now be absent, not merely busy.
+        if wait_pipe(winpipe.PIPE_NAME, 50) or C.get_last_error() != 2:
+            return 16
+        return 0
     except Exception as exc:
         # Bounded exit categories only; no raw privileged-process diagnostics.
         if phase == 'identity':
