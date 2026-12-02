@@ -14,6 +14,15 @@ class WindowsStatusEndpoint:
         if type(self.digest) is not str or re.fullmatch('[a-f0-9]{64}', self.digest) is None:
             raise AdmissionError('independently approved lowercase SHA-256 required')
 
+def current_account_endpoint(digest):
+    """Bind the explicit digest to the actual local process token, without IPC."""
+    # Validate before invoking native identity lookup; never infer a digest from
+    # a service response, an environment variable or an untrusted local file.
+    if type(digest) is not str or re.fullmatch('[a-f0-9]{64}', digest) is None:
+        raise AdmissionError('independently approved lowercase SHA-256 required')
+    return WindowsStatusEndpoint(winpipe._Api().process_sid(), digest)
+
+
 def inspect_status(endpoint):
     if type(endpoint) is not WindowsStatusEndpoint:
         raise AdmissionError('explicit Windows status endpoint required')
