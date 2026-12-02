@@ -210,9 +210,23 @@ def verify_authenticated_status(dashboard, sid, stage):
             raise TimeoutError('status fixture not available')
         time.sleep(0.05)
     stage('status_auth_button')
-    dashboard.review_endpoint = windows_status.WindowsStatusEndpoint(sid, plan.digest)
+    from unittest.mock import patch
     dashboard._navigate('overview')
     dashboard._navigate('about')
+    # Exercise the actual session-only UI configuration command; replace only
+    # the modal text prompt, not native token lookup or the transport.
+    with patch('nyx_sentinel.gui.simpledialog.askstring', return_value=None):
+        dashboard._configure_windows_status()
+    if dashboard.review_endpoint is not None or dashboard.review_button.cget('state') != 'disabled':
+        raise RuntimeError('cancelled status configuration changed admission')
+    with patch('nyx_sentinel.gui.simpledialog.askstring', return_value='invalid'):
+        dashboard._configure_windows_status()
+    if dashboard.review_endpoint is not None or dashboard.review_button.cget('state') != 'disabled':
+        raise RuntimeError('invalid status configuration admitted')
+    with patch('nyx_sentinel.gui.simpledialog.askstring', return_value=plan.digest):
+        dashboard._configure_windows_status()
+    if dashboard.review_endpoint != windows_status.WindowsStatusEndpoint(sid, plan.digest) or dashboard.review_busy:
+        raise RuntimeError('explicit status configuration did not bind local token')
     if dashboard.review_button.cget('state') != 'normal':
         raise RuntimeError('explicit status option unavailable')
     dashboard.review_button.invoke()
