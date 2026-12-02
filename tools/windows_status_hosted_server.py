@@ -35,6 +35,10 @@ def main():
         wait_pipe = C.WinDLL('kernel32', use_last_error=True).WaitNamedPipeW
         wait_pipe.argtypes = [W.LPCWSTR, W.DWORD]
         wait_pipe.restype = W.BOOL
+        # A completed session must leave no instance before a new listener
+        # can be opened. Check absence independently of the subsequent stop.
+        if wait_pipe(winpipe.PIPE_NAME, 50) or C.get_last_error() != 2:
+            return 16
         outcomes = []
         def idle_listener():
             try:

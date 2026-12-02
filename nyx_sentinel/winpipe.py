@@ -302,7 +302,10 @@ def listen(sid, *, accept_timeout=15, session_timeout=2, stop_event=None):
         _check_stop(stop_event)
         yield _Stream(api, handle, _deadline(session_timeout), peer_sid=sid, stop_event=stop_event)
     finally:
-        api.CloseHandle(handle)
+        # Do not publish a completed session or a successful client receipt
+        # if the native handle release itself was not confirmed.
+        if not api.CloseHandle(handle):
+            raise AdmissionError('Windows pipe cleanup unconfirmed')
 
 
 @contextmanager
@@ -324,4 +327,7 @@ def connect(sid, *, timeout=1.5):
         _remaining(end)
         yield _Stream(api, handle, end)
     finally:
-        api.CloseHandle(handle)
+        # Do not publish a completed session or a successful client receipt
+        # if the native handle release itself was not confirmed.
+        if not api.CloseHandle(handle):
+            raise AdmissionError('Windows pipe cleanup unconfirmed')

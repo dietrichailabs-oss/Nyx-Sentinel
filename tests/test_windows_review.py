@@ -130,6 +130,39 @@ class AdapterTests(unittest.TestCase):
         api.authenticate_pipe.assert_called_once_with(456,SID)
         api.CloseHandle.assert_called_once_with(456)
 
+    def test_nowait_ready_is_not_authenticated_connection(self):
+        api = self.api()
+        api.process_sid.return_value = winpipe.SYSTEM_SID
+        api.CreateNamedPipeW.return_value = 456
+        api.ConnectNamedPipe.side_effect = [True, False, False]
+        with patch.object(winpipe, '_Api', return_value=api), \
+             patch.object(C, 'get_last_error', side_effect=[536, 535], create=True):
+            with winpipe.listen(SID):
+                self.assertEqual(api.ConnectNamedPipe.call_count, 3)
+        api.CloseHandle.assert_called_once_with(456)
+
+    def test_client_close_failure_cannot_report_success(self):
+        api = self.api()
+        api.CloseHandle.return_value = False
+        with patch.object(winpipe, '_Api', return_value=api):
+            with self.assertRaisesRegex(AdmissionError, 'cleanup unconfirmed'):
+                with winpipe.connect(SID):
+                    pass
+        api.CloseHandle.assert_called_once_with(123)
+
+    def test_server_close_failure_cannot_complete_session(self):
+        api = self.api()
+        api.process_sid.return_value = winpipe.SYSTEM_SID
+        api.CreateNamedPipeW.return_value = 456
+        api.ConnectNamedPipe.return_value = False
+        api.CloseHandle.return_value = False
+        with patch.object(winpipe, '_Api', return_value=api), \
+             patch.object(C, 'get_last_error', return_value=535, create=True):
+            with self.assertRaisesRegex(AdmissionError, 'cleanup unconfirmed'):
+                with winpipe.listen(SID):
+                    pass
+        api.CloseHandle.assert_called_once_with(456)
+
     def test_server_bad_security_closes_without_accept(self):
         api = self.api(); api.process_sid.return_value = winpipe.SYSTEM_SID
         api.CreateNamedPipeW.return_value=456
