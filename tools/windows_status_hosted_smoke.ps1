@@ -21,6 +21,7 @@ $taskRegistered = $false
 $stageCreated = $false
 $phase = 'stage'
 $passed = $false
+$serverCategory = 'NOT_OBSERVED'
 function Lock-FixtureItem($item) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Fixture reparse point refused' }
     if ($item.PSIsContainer) { $acl = [Security.AccessControl.DirectorySecurity]::new(); $sddl = 'O:BAG:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)' }
@@ -76,6 +77,16 @@ try {
 } finally {
     # Never leave a registered task or privileged fixture on a runner.
     if ($taskRegistered) {
+        # Sample only a completed task before stopping it; never print arbitrary
+        # exit values, command lines, account identifiers or paths.
+        if ((Get-ScheduledTask -TaskName $name).State -eq 'Ready') {
+            $code = (Get-ScheduledTaskInfo -TaskName $name).LastTaskResult
+            $serverCategory = switch ($code) {
+                0 {'PASS'} 2 {'FixtureGuard'} 10 {'IdentityRefused'} 11 {'PlanRefused'}
+                12 {'AdmissionError'} 13 {'TimeoutError'} 14 {'PermissionError'}
+                15 {'OSError'} 16 {'UnexpectedError'} default {'OtherExit'}
+            }
+        } else { $serverCategory = 'NOT_COMPLETED' }
         if ((Get-ScheduledTask -TaskName $name).State -in @('Running','Queued')) {
             Stop-ScheduledTask -TaskName $name
             $end = [DateTime]::UtcNow.AddSeconds(10)
@@ -91,7 +102,10 @@ try {
         Remove-Item -LiteralPath $stage -Recurse -Force
         if (Test-Path -LiteralPath $stage) { throw 'Fixture payload cleanup unconfirmed' }
     }
-    if (-not $passed) { [ordered]@{status='FAIL';phase=$phase;firewall='NOT RUN'} | ConvertTo-Json | Set-Content -LiteralPath $Evidence }
+    if (-not $passed) {
+        [ordered]@{status='FAIL';phase=$phase;exception_type=$serverCategory;firewall='NOT RUN'} | ConvertTo-Json | Set-Content -LiteralPath $Evidence
+        Write-Output "Hosted status fixture diagnostic: phase=$phase; exception_type=$serverCategory"
+    }
 }
 [ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $before);server='SYSTEM synthetic status only';client='restricted private desktop';task_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
 Write-Output 'Hosted SYSTEM status-only fixture and frozen restricted GUI exchange PASS; task and payload removed; firewall NOT RUN'

@@ -83,7 +83,7 @@ def verify_untrusted_status_pipe():
         api.check(api.CloseHandle(handle))
 
 
-def verify_authenticated_status(dashboard, sid):
+def verify_authenticated_status(dashboard, sid, stage):
     """Hosted-only positive fixture; the real GUI sends one authenticated status."""
     import ctypes as c
     from ctypes import wintypes as w
@@ -95,6 +95,7 @@ def verify_authenticated_status(dashboard, sid):
             or os.environ.get('GITHUB_REF') != 'refs/heads/engineering/m0.17-native-ci'
             or os.environ.get('GITHUB_EVENT_NAME') != 'push' or elevated()):
         raise RuntimeError('hosted restricted fixture required')
+    stage('status_auth_plan')
     network = ip_network('8.8.8.0/24')
     plan = enforcement.build_plan(
         [ranges.RangeRecord(int(network.network_address), int(network.broadcast_address), 4)],
@@ -104,24 +105,36 @@ def verify_authenticated_status(dashboard, sid):
     wait = kernel.WaitNamedPipeW
     wait.argtypes = [w.LPCWSTR, w.DWORD]
     wait.restype = w.BOOL
+    stage('status_auth_wait')
     deadline = time.monotonic() + 8
     while not wait(winpipe.PIPE_NAME, 200):
-        if c.get_last_error() not in (2, 121, 231) or time.monotonic() >= deadline:
-            raise RuntimeError('status fixture not available')
+        code = c.get_last_error()
+        if code == 5:
+            raise PermissionError('status fixture wait refused')
+        if code not in (2, 121, 231):
+            raise OSError('status fixture wait failed')
+        if time.monotonic() >= deadline:
+            raise TimeoutError('status fixture not available')
         time.sleep(0.05)
+    stage('status_auth_button')
     dashboard.review_endpoint = windows_status.WindowsStatusEndpoint(sid, plan.digest)
     dashboard._navigate('overview')
     dashboard._navigate('about')
     if dashboard.review_button.cget('state') != 'normal':
         raise RuntimeError('explicit status option unavailable')
     dashboard.review_button.invoke()
+    stage('status_auth_response')
     receipt = dashboard.review_queue.get(timeout=3)
     expected = (f'Authenticated inactive snapshot: {plan.prefix_count:,} prefixes, '
                 f'{plan.lease_seconds}s reviewed lease. SHA-256 matched. Disconnected. '
                 'No approval or firewall action performed.')
     if receipt != expected:
-        # Keep the diagnostic bounded: do not emit response data, SIDs or paths.
-        raise RuntimeError('authenticated status exchange refused')
+        # Only exact fixed GUI refusal messages are classified; never emit the
+        # received text, response data, SIDs or paths.
+        for kind in (winpipe.AdmissionError, PermissionError, TimeoutError, FileNotFoundError, OSError, ValueError):
+            if receipt == f'Service inspection refused or unavailable: {kind.__name__}. No approval sent.':
+                raise kind('authenticated status exchange refused')
+        raise RuntimeError('unexpected status receipt')
 
 
 def offline_smoke(*, native_status=False):
@@ -131,6 +144,9 @@ def offline_smoke(*, native_status=False):
     if os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted':
         return 2
     phase = 'token_and_frozen'
+    def stage(value):
+        nonlocal phase
+        phase = value
     scratch = None
     report = None
     try:
@@ -167,7 +183,7 @@ def offline_smoke(*, native_status=False):
             actual_sid = winpipe._Api().process_sid()
             if native_status:
                 phase = 'status_authenticated_exchange'
-                verify_authenticated_status(dashboard, actual_sid)
+                verify_authenticated_status(dashboard, actual_sid, stage)
             else:
                 wrong_sid = 'S-1-5-21-1-2-3-4' if actual_sid != 'S-1-5-21-1-2-3-4' else 'S-1-5-21-1-2-3-5'
                 dashboard.review_endpoint = windows_status.WindowsStatusEndpoint(wrong_sid, 'a'*64)
