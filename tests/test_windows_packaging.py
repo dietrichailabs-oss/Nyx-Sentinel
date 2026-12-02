@@ -225,12 +225,48 @@ class WindowsStagingTests(unittest.TestCase):
             self.assertIn(name, build.MODULES)
             self.assertNotIn('nyx_sentinel.' + name, excluded)
 
+
+    def test_status_build_exact_clean_commit_and_separate_receipt(self):
+        commit = 'a' * 40
+        dest = self.root / 'status'
+        def fake_build(command, **kwargs):
+            self.assertIn('NyxSentinelStatus', command)
+            self.assertIn('--onedir', command)
+            self.assertTrue(kwargs['check'])
+            bundle = dest / 'NyxSentinelStatus'
+            bundle.mkdir()
+            (bundle / 'NyxSentinelStatus.exe').write_bytes(b'fake fixture')
+        with patch.object(build, 'require_native', return_value={'python': 'fixture'}), \
+             patch.object(build.subprocess, 'check_output', side_effect=[commit, '', commit, '']), \
+             patch.object(build.subprocess, 'run', side_effect=fake_build), \
+             patch.object(build, 'verify_x64_pe') as pe:
+            receipt = build.build_status(dest, commit)
+            pe.assert_called_once_with(dest / 'NyxSentinelStatus/NyxSentinelStatus.exe')
+        data = json.loads(receipt.read_text())
+        self.assertEqual(data['mode'], 'STATUS_ONLY')
+        self.assertEqual(data['source_commit'], commit)
+        self.assertEqual(data['release'], 'BLOCKED')
+        self.assertEqual(data['files'], build.inventory(dest / 'NyxSentinelStatus'))
+        self.assertNotIn('status-service-build.json', data['files'])
+
+    def test_status_build_refuses_unpinned_or_dirty_source_before_output(self):
+        dest = self.root / 'status'
+        with patch.object(build, 'require_native', return_value={}), \
+             patch.object(build.subprocess, 'check_output', side_effect=['a' * 40, ' M file']), \
+             patch.object(build.subprocess, 'run') as run:
+            with self.assertRaisesRegex(ValueError, 'exact source commit'):
+                build.build_status(dest, 'main')
+            with self.assertRaisesRegex(ValueError, 'exact clean source'):
+                build.build_status(dest, 'a' * 40)
+            run.assert_not_called()
+        self.assertFalse(dest.exists())
+
     def test_production_status_service_is_separate_and_inventory_bound(self):
         workflow = (ROOT / '.github/workflows/windows-desktop-build.yml').read_text()
         script = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
         entry_path = ROOT / 'packaging/windows/status_service_entry.py'
         self.assertIn('main(production=True)', entry_path.read_text())
-        self.assertIn('--name NyxSentinelStatus', workflow)
+        self.assertIn('--status-only --source-commit $env:GITHUB_SHA', workflow)
         self.assertIn('-ProductionIdentity -ExpectedInventory', workflow)
         self.assertIn('status-service-build.json', workflow)
         self.assertIn('Confirm-BuildInventory $before', script)

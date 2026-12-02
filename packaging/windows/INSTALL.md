@@ -36,11 +36,29 @@ smoke, and verifies per-user uninstall and absence of the install directory and
 registrations. See the separate installer-lifecycle receipt; a compile receipt
 alone is not an install PASS. No installer is distributed.
 This installer is not a service installer, signed distribution or physical Windows acceptance.
-Separately, the hosted engineering workflow registers a unique manual-start
-LocalSystem SCM fixture in protected storage, executes two authenticated status-only
-GUI exchanges, requests SCM STOP on an idle native listener, and requires process,
-pipe, service registration and payload removal. This synthetic fixture is not a
-production service installer or recovery qualification; no firewall activation.
+Separately, hosted Windows Server 2022 engineering tests exercise the fixed
+production-identity manual-start LocalSystem status-only service, protected plan
+custody, explicit provisioning, authenticated restricted GUI exchanges, recovery
+and stopped-service removal. This is not physical Windows packet enforcement.
+
+## Build the separate status-only service (engineering hold)
+
+In the same trusted pinned Windows build environment, from an exact reviewed clean
+Git checkout, use the same non-installing builder as hosted CI:
+
+```powershell
+python -I packaging/windows/build_preview.py C:\\Engineering\\SentinelStatusHeld `
+  --status-only --source-commit $approvedCommit
+```
+
+The output must be new and outside the checkout. The `NyxSentinelStatus` bundle
+and adjacent `status-service-build.json` receipt are separate from the desktop
+installer. Preserve the receipt SHA-256 independently along with the approved
+source commit and independently reviewed policy digest. No approved plan is
+bundled; this command neither registers nor starts a service. The existing
+`status_provision.ps1` is a separately authorized administrator procedure, not
+part of the per-user installer. No distribution or end-user execution approval
+is implied; dependencies/notices, signing and physical acceptance remain held.
 
 ## Native acceptance (NOT RUN in M0.14)
 

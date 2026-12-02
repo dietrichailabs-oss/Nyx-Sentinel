@@ -181,14 +181,60 @@ def build(dest, compiler, notices):
     return installer
 
 
+
+def build_status(dest, source_commit):
+    """Build the separately provisioned status-only service, never install or run it."""
+    if type(source_commit) is not str or not re.fullmatch(r'[a-f0-9]{40}', source_commit):
+        raise ValueError('exact source commit required')
+    versions = require_native()
+    dest = dest.resolve()
+    if dest.is_relative_to(SOURCE.resolve()):
+        raise ValueError('status output must be outside source checkout')
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(SOURCE), *args],
+                                       text=True, timeout=30).strip()
+    if git('rev-parse', 'HEAD') != source_commit or git('status', '--porcelain', '--untracked-files=all'):
+        raise ValueError('exact clean source checkout required')
+    dest.mkdir(parents=False, exist_ok=False)
+    spec = dest / 'spec'
+    spec.mkdir()
+    subprocess.run([sys.executable, '-I', '-m', 'PyInstaller', '--clean', '--noconfirm',
+                    '--onedir', '--name', 'NyxSentinelStatus', '--paths', str(SOURCE),
+                    '--distpath', str(dest), '--workpath', str(dest / 'work'),
+                    '--specpath', str(spec),
+                    str(SOURCE / 'packaging/windows/status_service_entry.py')],
+                   cwd=SOURCE, timeout=1800, check=True)
+    bundle = dest / 'NyxSentinelStatus'
+    verify_x64_pe(bundle / 'NyxSentinelStatus.exe')
+    files = inventory(bundle)
+    if 'approved-plan.json' in files or 'NyxSentinelPreview.exe' in files:
+        raise ValueError('status bundle must not include a plan or desktop executable')
+    if git('rev-parse', 'HEAD') != source_commit or git('status', '--porcelain', '--untracked-files=all'):
+        raise ValueError('source checkout changed during build')
+    receipt = dest / 'status-service-build.json'
+    write_json(receipt, {'mode': 'STATUS_ONLY', 'source_commit': source_commit,
+                         'files': files, 'versions': versions, 'release': 'BLOCKED'})
+    return receipt
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('output', type=Path, help='new, absent directory with existing parent')
-    p.add_argument('--stage-only', action='store_true')
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--stage-only', action='store_true')
+    modes.add_argument('--status-only', action='store_true')
+    p.add_argument('--source-commit', help='exact reviewed commit for status-only build')
     p.add_argument('--iscc', type=Path)
     p.add_argument('--notices', type=Path)
     args = p.parse_args()
     dest = args.output.absolute()
+    if args.status_only:
+        if args.iscc or args.notices or not args.source_commit:
+            p.error('status-only requires --source-commit; no compiler or notices options')
+        print(build_status(dest, args.source_commit))
+        return
+    if args.source_commit:
+        p.error('--source-commit requires --status-only')
     if args.stage_only:
         if args.iscc or args.notices:
             p.error('compiler/notices not used for stage-only')

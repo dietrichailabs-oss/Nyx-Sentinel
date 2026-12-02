@@ -155,12 +155,9 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
           $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
           $py = "$root\venv\Scripts\python.exe"
-          New-Item -ItemType Directory -Path "$root\service-spec" | Out-Null
-          & $py -I -m PyInstaller --clean --noconfirm --onedir --name NyxSentinelStatus --paths "$env:GITHUB_WORKSPACE" --distpath "$root\service-dist" --workpath "$root\service-work" --specpath "$root\service-spec" packaging/windows/status_service_entry.py
+          & $py -I packaging/windows/build_preview.py "$root/service-dist" --status-only --source-commit $env:GITHUB_SHA
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          $bundle = "$root/service-dist/NyxSentinelStatus"
-          & $py -I -c "import runpy,sys,json,os; from pathlib import Path; m=runpy.run_path(sys.argv[1]); root=Path(sys.argv[2]); m['verify_x64_pe'](root/'NyxSentinelStatus.exe'); print(json.dumps({'mode':'STATUS_ONLY','source_commit':os.environ['GITHUB_SHA'],'files':m['inventory'](root),'release':'BLOCKED'}))" packaging/windows/build_preview.py $bundle | Set-Content "$root/evidence/status-service-build.json"
-          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item -LiteralPath "$root/service-dist/status-service-build.json" -Destination "$root/evidence/status-service-build.json"
       - name: Provision exact production-identity service on disposable hosted Windows only
         shell: pwsh
         run: |
