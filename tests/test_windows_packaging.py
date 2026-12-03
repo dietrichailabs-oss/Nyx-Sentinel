@@ -260,6 +260,49 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertNotIn('status_provision.ps1', data['files'])
         self.assertNotIn('NyxSentinelStatus.exe', data['administrator_files'])
 
+    def test_desktop_build_refuses_binary_notice_before_native_build(self):
+        compiler = self.root / 'ISCC.exe'
+        compiler.write_bytes(b'fixture')
+        notices = self.root / 'notices'
+        notices.mkdir()
+        (notices / 'unexpected.exe').write_bytes(b'fixture')
+        dest = self.root / 'desktop'
+        with patch.object(build, 'require_native', return_value={}), \
+             patch.object(build.subprocess, 'run') as native:
+            with self.assertRaisesRegex(ValueError, 'plain text'):
+                build.build(dest, compiler, notices)
+            native.assert_not_called()
+        self.assertFalse(dest.exists())
+
+    def test_desktop_build_binds_notice_inventory_without_approval(self):
+        compiler = self.root / 'ISCC.exe'
+        compiler.write_bytes(b'fixture')
+        notices = self.root / 'notices'
+        notices.mkdir()
+        (notices / 'LICENSE.txt').write_bytes(b'synthetic test notice')
+        dest = self.root / 'desktop'
+
+        def fake_build(command, **kwargs):
+            if 'PyInstaller' in command:
+                app = dest / 'bundle' / build.APP
+                app.mkdir(parents=True)
+                (app / (build.APP + '.exe')).write_bytes(b'fixture')
+            else:
+                folder = dest / 'installer'
+                folder.mkdir()
+                (folder / f'{build.APP}-{build.version(ROOT)}-Windows-x64-Setup.exe').write_bytes(b'fixture')
+
+        with patch.object(build, 'require_native', return_value={}), \
+             patch.object(build.subprocess, 'run', side_effect=fake_build), \
+             patch.object(build, 'verify_x64_pe'):
+            installer = build.build(dest, compiler, notices)
+        manifest = json.loads((dest / 'build-manifest.json').read_text())
+        self.assertTrue(installer.is_file())
+        self.assertEqual(manifest['notice_files'], build.inventory(notices))
+        self.assertEqual(manifest['notice_review'], 'NOT VERIFIED')
+        self.assertEqual(manifest['release'], 'BLOCKED')
+        self.assertEqual(manifest['bundle_files'], build.inventory(dest / 'bundle' / build.APP))
+
     def test_status_notices_exact_text_inventory_and_mutation_refusal(self):
         notices = self.root / 'notices'
         notices.mkdir()

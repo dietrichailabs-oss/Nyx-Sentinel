@@ -155,8 +155,17 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
           $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
           $py = "$root\venv\Scripts\python.exe"
-          & $py -I packaging/windows/build_preview.py "$root/service-dist" --status-only --source-commit $env:GITHUB_SHA
+          # Exercise the optional notice copy through the actual packaged service.
+          # Synthetic text only: never claim it is a reviewed redistribution notice.
+          $fixture = Join-Path $root 'notice-fixture'
+          New-Item -ItemType Directory -Path $fixture | Out-Null
+          Set-Content -LiteralPath "$fixture/TEST-NOTICE.txt" -Value 'Synthetic engineering fixture; NOT a redistribution notice.' -Encoding ascii
+          & $py -I packaging/windows/build_preview.py "$root/service-dist" --status-only --source-commit $env:GITHUB_SHA --notices $fixture
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $receipt = Get-Content "$root/service-dist/status-service-build.json" -Raw | ConvertFrom-Json
+          $fixtureHash = (Get-FileHash -LiteralPath "$fixture/TEST-NOTICE.txt" -Algorithm SHA256).Hash
+          if ($receipt.notice_review -cne 'NOT VERIFIED' -or $receipt.release -cne 'BLOCKED' -or $receipt.notice_files.'TEST-NOTICE.txt' -ne $fixtureHash -or $receipt.files.'ThirdPartyNotices/TEST-NOTICE.txt' -ne $fixtureHash) { throw 'Synthetic notice inventory or hold mismatch' }
+          Write-Output 'Synthetic status notice bound to package inventory; redistribution BLOCKED'
           Copy-Item -LiteralPath "$root/service-dist/status-service-build.json" -Destination "$root/evidence/status-service-build.json"
       - name: Provision exact production-identity service on disposable hosted Windows only
         shell: pwsh

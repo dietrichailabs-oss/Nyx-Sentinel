@@ -17,7 +17,11 @@ python -I packaging/windows/build_preview.py C:\Engineering\NyxPreview015 `
 ```
 
 The output directory must not exist. The notices directory must contain the
-reviewed notices for the actual Python/Tcl/Tk/psutil/PyInstaller bundle. Inspect
+reviewed notices for the actual Python/Tcl/Tk/psutil/PyInstaller bundle. Both
+Windows build paths accept only a bounded plain-text notice inventory; executable,
+binary and changed notice files are refused. The desktop build manifest records
+the exact notice hashes and NOT VERIFIED review status; it is not a license
+approval. Inspect
 `source-manifest.json`, the generated bundle, the PyInstaller analysis/archive
 inventory, and `build-manifest.json`. Verify all installed file hashes against
 the manifest. The script emits an unsigned installer only after the native

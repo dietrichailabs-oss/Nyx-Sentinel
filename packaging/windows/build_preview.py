@@ -146,14 +146,17 @@ def build(dest, compiler, notices):
     compiler = compiler.resolve(strict=True)
     if not compiler.is_file() or compiler.name.lower() != 'iscc.exe':
         raise ValueError('explicit trusted Inno Setup ISCC.exe required')
-    notices = notices.resolve(strict=True)
-    if not notices.is_dir():
+    if not stat.S_ISDIR(plain_stat(notices).st_mode):
         raise ValueError('reviewed third-party notices directory required')
+    notices = notices.resolve(strict=True)
     if dest.resolve().is_relative_to(notices):
         raise ValueError('output must be outside the notices directory')
     notice_inventory = inventory(notices)
     if not notice_inventory:
         raise ValueError('reviewed third-party notices directory is empty')
+    # Refuse non-notice payloads before starting the expensive native build.
+    for _ in notice_bytes(notices, notice_inventory):
+        pass
     stage(SOURCE, dest)
     subprocess.run([sys.executable, '-I', '-m', 'PyInstaller', '--clean', '--noconfirm',
                     '--distpath', str(dest / 'bundle'), '--workpath', str(dest / 'work'),
@@ -162,11 +165,7 @@ def build(dest, compiler, notices):
     verify_x64_pe(app / (APP + '.exe'))
     copy_regular(dest / 'LICENSE', app / 'LICENSE')
     copy_regular(dest / 'INSTALL.md', app / 'README.txt')
-    for rel, expected in notice_inventory.items():
-        target = app / 'ThirdPartyNotices' / rel
-        copy_regular(notices / rel, target)
-        if digest(target) != expected:
-            raise RuntimeError('notice changed during build')
+    copy_status_notices(app, notices, notice_inventory)
     app_inventory = inventory(app)
     subprocess.run([str(compiler), str(dest / 'installer.iss')], cwd=dest, timeout=900, check=True)
     installer = dest / 'installer' / f'{APP}-{version(SOURCE)}-Windows-x64-Setup.exe'
@@ -177,13 +176,14 @@ def build(dest, compiler, notices):
     write_json(dest / 'build-manifest.json', {'mode': 'MONITOR_ONLY', 'versions': versions,
                'compiler_sha256': digest(compiler), 'source_manifest_sha256': digest(dest / 'source-manifest.json'),
                'bundle_files': app_inventory, 'installer': {'file': installer.name, 'sha256': digest(installer)},
+               'notice_files': notice_inventory, 'notice_review': 'NOT VERIFIED',
                'native_acceptance': 'NOT RUN', 'release': 'BLOCKED'})
     return installer
 
 
 
-def copy_status_notices(bundle, notices, expected):
-    """Copy only bounded plain-text notices; never treat presence as approval."""
+def notice_bytes(notices, expected):
+    """Yield only bounded, hash-verified plain-text distribution notices."""
     if not expected or len(expected) > 256:
         raise ValueError('nonempty bounded status notices required')
     if inventory(notices) != expected:
@@ -204,11 +204,19 @@ def copy_status_notices(bundle, notices, expected):
         content = raw.decode('utf-8-sig')
         if any(ord(ch) < 32 and ch not in '\r\n\t' for ch in content):
             raise ValueError('status notice is not plain text')
+        yield path, raw
+    if inventory(notices) != expected:
+        raise ValueError('status notice inventory changed')
+
+
+def copy_status_notices(bundle, notices, expected):
+    """Copy the exact plain-text inventory for either Windows package."""
+    for path, raw in notice_bytes(notices, expected):
         target = bundle / 'ThirdPartyNotices' / path
         target.parent.mkdir(parents=True, exist_ok=True)
         with target.open('xb') as stream:
             stream.write(raw)
-    if inventory(bundle / 'ThirdPartyNotices') != expected or inventory(notices) != expected:
+    if inventory(bundle / 'ThirdPartyNotices') != expected:
         raise ValueError('status notice inventory changed')
     return expected
 
