@@ -164,7 +164,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
           $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
-          & ./tools/windows_status_hosted_smoke.ps1 -ProductionIdentity -ExpectedInventory "$root/evidence/status-service-build.json" -ServiceBundle "$root/service-dist/NyxSentinelStatus" -DesktopExe "$root/stage/bundle/NyxSentinelPreview/NyxSentinelPreview.exe" -Scratch "$root/native-status-scratch" -Evidence "$root/evidence/native-status-fixture.json" -ClientEvidence "$root/evidence/native-status-client.json"
+          & ./tools/windows_status_hosted_smoke.ps1 -ProductionIdentity -ExpectedInventory "$root/evidence/status-service-build.json" -ServiceBundle "$root/service-dist/NyxSentinelStatus" -AdminBundle "$root/service-dist/status-admin" -DesktopExe "$root/stage/bundle/NyxSentinelPreview/NyxSentinelPreview.exe" -Scratch "$root/native-status-scratch" -Evidence "$root/evidence/native-status-fixture.json" -ClientEvidence "$root/evidence/native-status-client.json"
       - name: Retain hashes and build evidence only
         if: always()
         uses: actions/upload-artifact@v4

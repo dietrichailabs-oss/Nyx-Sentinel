@@ -5,7 +5,8 @@ param(
   [Parameter(Mandatory=$true)][string]$Evidence,
   [Parameter(Mandatory=$true)][string]$ClientEvidence,
   [switch]$ProductionIdentity,
-  [string]$ExpectedInventory
+  [string]$ExpectedInventory,
+  [string]$AdminBundle
 )
 $ErrorActionPreference = 'Stop'
 if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel' -or $env:GITHUB_REF -ne 'refs/heads/engineering/m0.17-native-ci' -or $env:GITHUB_EVENT_NAME -ne 'push') { throw 'Hosted engineering push required' }
@@ -14,8 +15,8 @@ $bundleName = if ($ProductionIdentity) { 'NyxSentinelStatus' } else { 'NyxSentin
 $exeName = "$bundleName.exe"
 if ((Split-Path $source -Leaf) -cne $bundleName -or (Test-Path -LiteralPath $Evidence) -or (Test-Path -LiteralPath $ClientEvidence)) { throw 'Unexpected fixture inputs' }
 if (-not (Test-Path -LiteralPath (Join-Path $source $exeName) -PathType Leaf)) { throw 'Exact status executable required' }
-if ($ProductionIdentity -and -not $ExpectedInventory) { throw 'Production identity requires independent build inventory' }
-if (-not $ProductionIdentity -and $ExpectedInventory) { throw 'Unexpected fixture inventory' }
+if ($ProductionIdentity -and (-not $ExpectedInventory -or -not $AdminBundle)) { throw 'Production identity requires independent build inventory and administrator bundle' }
+if (-not $ProductionIdentity -and ($ExpectedInventory -or $AdminBundle)) { throw 'Unexpected fixture inventory' }
 $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
 $sid = $identity.User.Value
 if ($sid -notmatch '^S-1-(5-21|12-1)(-[0-9]{1,10}){4}$' -or -not ([Security.Principal.WindowsPrincipal]::new($identity)).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Hosted administrator fixture launcher required' }
@@ -73,6 +74,18 @@ function Inventory($root) {
     }
     return ($result | ConvertTo-Json -Compress)
 }
+if ($ProductionIdentity) {
+    $admin = (Resolve-Path -LiteralPath $AdminBundle).Path
+    if ((Split-Path $admin -Leaf) -cne 'status-admin') { throw 'Unexpected administrator bundle' }
+    $receipt = Get-Content -LiteralPath $ExpectedInventory -Raw | ConvertFrom-Json -AsHashtable
+    $actualAdmin = (Inventory $admin) | ConvertFrom-Json -AsHashtable
+    $requiredAdmin = @('status_provision.ps1','INSTALL.md','LICENSE')
+    if ($receipt.source_commit -cne $env:GITHUB_SHA -or $receipt.mode -cne 'STATUS_ONLY' -or $receipt.release -cne 'BLOCKED' -or $receipt.administrator_files.Count -ne 3 -or $actualAdmin.Count -ne 3) { throw 'Exact administrator inventory required' }
+    foreach ($key in $requiredAdmin) {
+        if (-not $actualAdmin.Contains($key) -or -not $receipt.administrator_files.Contains($key) -or $receipt.administrator_files[$key] -cnotmatch '^[a-f0-9]{64}$' -or $actualAdmin[$key].ToLowerInvariant() -cne $receipt.administrator_files[$key]) { throw 'Administrator bundle identity mismatch' }
+    }
+    Write-Output 'Exact packaged administrator tooling inventory PASS'
+}
 try {
     if ((Test-Path -LiteralPath $stage) -or (FixtureService)) { throw 'Fixture collision' }
     if ($ProductionIdentity) {
@@ -84,7 +97,7 @@ try {
     $digest = & python -I -c "import sys; sys.path.insert(0,sys.argv[1]); from pathlib import Path; from ipaddress import ip_network; from nyx_sentinel import enforcement,ranges; from nyx_sentinel.lab_control import encode_plan; n=ip_network('8.8.8.0/24'); p=enforcement.build_plan([ranges.RangeRecord(int(n.network_address),int(n.broadcast_address),4)],essential=('1.1.1.1/32',),lease_seconds=5); Path(sys.argv[2]).write_bytes(encode_plan(p)); print(p.digest)" "$PSScriptRoot/.." $planFile
         if ($LASTEXITCODE -ne 0 -or $digest -cnotmatch '^[a-f0-9]{64}$') { throw 'Fixture plan provisioning refused' }
         $receiptHash = (Get-FileHash -LiteralPath $ExpectedInventory -Algorithm SHA256).Hash.ToLowerInvariant()
-        $provision = "$PSScriptRoot/../packaging/windows/status_provision.ps1"
+        $provision = Join-Path $admin "status_provision.ps1"
         try {
             $refused = $false
             try {

@@ -209,11 +209,18 @@ def build_status(dest, source_commit):
     files = inventory(bundle)
     if 'approved-plan.json' in files or 'NyxSentinelPreview.exe' in files:
         raise ValueError('status bundle must not include a plan or desktop executable')
+    # Keep administrator tooling outside both the executable bundle and GUI.
+    admin = dest / 'status-admin'
+    for name in ('status_provision.ps1', 'INSTALL.md'):
+        copy_regular(SOURCE / 'packaging/windows' / name, admin / name)
+    copy_regular(SOURCE / 'LICENSE', admin / 'LICENSE')
+    admin_files = inventory(admin)
     if git('rev-parse', 'HEAD') != source_commit or git('status', '--porcelain', '--untracked-files=all'):
         raise ValueError('source checkout changed during build')
     receipt = dest / 'status-service-build.json'
     write_json(receipt, {'mode': 'STATUS_ONLY', 'source_commit': source_commit,
-                         'files': files, 'versions': versions, 'release': 'BLOCKED'})
+                         'files': files, 'administrator_files': admin_files,
+                         'versions': versions, 'release': 'BLOCKED'})
     return receipt
 
 

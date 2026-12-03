@@ -249,6 +249,13 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertEqual(data['release'], 'BLOCKED')
         self.assertEqual(data['files'], build.inventory(dest / 'NyxSentinelStatus'))
         self.assertNotIn('status-service-build.json', data['files'])
+        admin = dest / 'status-admin'
+        self.assertEqual(set(data['administrator_files']), {'status_provision.ps1', 'INSTALL.md', 'LICENSE'})
+        self.assertEqual(data['administrator_files'], build.inventory(admin))
+        self.assertEqual(data['administrator_files']['status_provision.ps1'],
+                         build.digest(ROOT / 'packaging/windows/status_provision.ps1'))
+        self.assertNotIn('status_provision.ps1', data['files'])
+        self.assertNotIn('NyxSentinelStatus.exe', data['administrator_files'])
 
     def test_status_build_refuses_unpinned_or_dirty_source_before_output(self):
         dest = self.root / 'status'
@@ -270,6 +277,9 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn('--status-only --source-commit $env:GITHUB_SHA', workflow)
         self.assertIn('-ProductionIdentity -ExpectedInventory', workflow)
         self.assertIn('status-service-build.json', workflow)
+        self.assertIn('-AdminBundle', workflow)
+        self.assertIn('Exact packaged administrator tooling inventory PASS', script)
+        self.assertIn('Join-Path $admin "status_provision.ps1"', script)
         self.assertIn('Confirm-BuildInventory $before', script)
         self.assertIn('Confirm-BuildInventory $staged', script)
         self.assertLess(script.index('Confirm-BuildInventory $staged'),

@@ -51,13 +51,17 @@ python -I packaging/windows/build_preview.py C:\\Engineering\\SentinelStatusHeld
   --status-only --source-commit $approvedCommit
 ```
 
-The output must be new and outside the checkout. The `NyxSentinelStatus` bundle
-and adjacent `status-service-build.json` receipt are separate from the desktop
-installer. Preserve the receipt SHA-256 independently along with the approved
+The output must be new and outside the checkout. The `NyxSentinelStatus` executable bundle, `status-admin` directory (the exact
+administrator provisioning script, instructions and project license), and adjacent
+`status-service-build.json` receipt are separate from the desktop installer.
+The receipt inventories the executable and administrator bundles separately.
+Keep both in trusted administrator-controlled staging and compare every file
+against the independently pinned receipt before any authorized execution. Preserve the receipt SHA-256 independently along with the approved
 source commit and independently reviewed policy digest. No approved plan is
-bundled; this command neither registers nor starts a service. The existing
-`status_provision.ps1` is a separately authorized administrator procedure, not
-part of the per-user installer. No distribution or end-user execution approval
+bundled; this command neither registers nor starts a service. The packaged
+`status-admin/status_provision.ps1` is a separately authorized administrator
+procedure, not part of the per-user installer. Hosted lifecycle testing uses
+that packaged script only after verifying its exact inventory. No distribution or end-user execution approval
 is implied; dependencies/notices, signing and physical acceptance remain held.
 
 ## Native acceptance (NOT RUN in M0.14)
