@@ -65,6 +65,20 @@ artifacts only, not a signed approval or proof of isolation. Keep all local
 address values private; return only reviewed hashes and the isolation description.
 Independent review and explicit owner authorization are still required.
 
+After independent review, retain the receipt SHA-256 separately from the held
+bundle and original private manifest. Before an execution approval, recompile
+and verify the exact three-file inventory offline (no elevation):
+
+```powershell
+python tools/prepare_wfp_candidate.py $candidateJson $newHeldDirectory --verify-receipt-sha256 $reviewedReceiptSha256
+if ($LASTEXITCODE -ne 0) { throw 'Candidate verification refused; stop' }
+```
+
+This rejects changed plan/matrix/receipt bytes, missing or extra files and a
+changed original manifest that affects the candidate. A matching result remains
+NOT_EXECUTED and BLOCKED. It does not lock files against later changes; repeat
+independent hash checks in the protected execution directory at admission.
+
 For an already independently compiled plan, the existing matrix-only route
 remains available. Create a local peer JSON object with keys "4" and "6"; each contains exactly
 "member_first", "member_second", "gap", "essential" with the actual peer IPs

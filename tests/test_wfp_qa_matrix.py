@@ -8,7 +8,7 @@ from nyx_sentinel.enforcement import build_plan
 from nyx_sentinel.ranges import RangeRecord, ListError
 from nyx_sentinel.wfp_qa_matrix import prepare_matrix, prepare_candidate
 from nyx_sentinel.lab_control import decode_plan
-from tools.prepare_wfp_candidate import write_candidate
+from tools.prepare_wfp_candidate import write_candidate, verify_candidate
 
 
 class WfpQaMatrixTests(unittest.TestCase):
@@ -88,3 +88,31 @@ class WfpQaMatrixTests(unittest.TestCase):
             with self.assertRaises(ListError):
                 write_candidate(dict(self.candidate_spec(), essential=[]), bad)
             self.assertFalse(bad.exists())
+
+    def test_candidate_preflight_reconstructs_and_pins_exact_bundle(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / "held"
+            spec = self.candidate_spec()
+            receipt = write_candidate(spec, out)
+            pin = sha256((out / "receipt.json").read_bytes()).hexdigest()
+            self.assertEqual(verify_candidate(spec, out, pin), receipt)
+            with self.assertRaises(ValueError):
+                verify_candidate(spec, out, "0" * 64)
+            with self.assertRaises(ValueError):
+                verify_candidate(dict(spec, lease_seconds=61), out, pin)
+            for name in ("plan.json", "matrix.json", "receipt.json"):
+                with self.subTest(name=name):
+                    path = out / name
+                    original = path.read_bytes()
+                    path.write_bytes(original + b" ")
+                    with self.assertRaises(ValueError):
+                        verify_candidate(spec, out, pin)
+                    path.write_bytes(original)
+            extra = out / "unexpected.txt"
+            extra.write_text("extra")
+            with self.assertRaises(ValueError):
+                verify_candidate(spec, out, pin)
+            extra.unlink()
+            (out / "matrix.json").unlink()
+            with self.assertRaises(ValueError):
+                verify_candidate(spec, out, pin)
