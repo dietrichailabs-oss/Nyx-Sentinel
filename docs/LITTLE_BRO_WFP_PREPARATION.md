@@ -44,7 +44,29 @@ essential remote address. Use an isolated peer with only the exact test addresse
 all test addresses must be disconnected from actual public routes. Do not infer
 essential endpoints from this checklist. Keep the aggregate cap unchanged.
 
-Create a local peer JSON object with keys "4" and "6"; each contains exactly
+To remove manual plan construction, the offline candidate builder accepts a local
+JSON object with exactly four keys: `blocked_prefixes` (explicit proposed CIDRs),
+`essential` (complete explicit essential CIDR inventory), `lease_seconds`
+(5–300), and `peers` (the two-family object below). Do not use real Internet
+endpoints or copy unit-test addresses into a connected network. No addresses
+are preselected by the tool. Each essential peer must be inside the original
+candidate block and removed by the shared exception compiler.
+
+```powershell
+$env:PYTHONPATH = $root
+python tools/prepare_wfp_candidate.py $candidateJson $newHeldDirectory
+if ($LASTEXITCODE -ne 0) { throw 'Candidate rejected; no trial authorized' }
+```
+
+This writes `plan.json`, `matrix.json` and `receipt.json` to a new directory.
+The receipt binds both file hashes and the semantic plan digest. Treat an absent
+receipt, changed hash or incomplete output as a refusal. These are review
+artifacts only, not a signed approval or proof of isolation. Keep all local
+address values private; return only reviewed hashes and the isolation description.
+Independent review and explicit owner authorization are still required.
+
+For an already independently compiled plan, the existing matrix-only route
+remains available. Create a local peer JSON object with keys "4" and "6"; each contains exactly
 "member_first", "member_second", "gap", "essential" with the actual peer IPs
 assigned for the proposed lab. The script refuses mismatches; it never creates
 a plan, starts a peer or adds a firewall rule.

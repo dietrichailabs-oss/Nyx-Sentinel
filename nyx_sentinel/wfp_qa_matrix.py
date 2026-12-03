@@ -4,9 +4,9 @@ The input addresses must be assigned only to an authorized disconnected lab peer
 This is a test oracle for the approved plan, not an assertion about WFP semantics.
 """
 from ipaddress import ip_address, ip_network
-from .enforcement import validate_plan
+from .enforcement import build_plan, validate_plan
 from .lab_control import wfp_probe_filter_count
-from .ranges import ListError
+from .ranges import ListError, RangeRecord
 
 ROLES = ("member_first", "member_second", "gap", "essential")
 
@@ -74,3 +74,35 @@ def prepare_matrix(plan, peers):
             "remaining_independent_checks": ["distinct-field AND (separate candidate required)",
                 "known-object absence", "crash and expiry", "existing firewall coexistence",
                 "BFE/kernel memory", "classification latency", "all phases with fresh flows"]}
+
+
+def prepare_candidate(spec):
+    """Compile explicit local lab inputs into a review-only plan and oracle.
+
+    No default target, network operation or authority to run the trial. The
+    operator must separately establish that all addresses are physically isolated.
+    """
+    if type(spec) is not dict or set(spec) != {
+            "blocked_prefixes", "essential", "lease_seconds", "peers"}:
+        raise ListError("exact candidate manifest fields required")
+    blocked, essential = spec["blocked_prefixes"], spec["essential"]
+    if (type(blocked) is not list or not 1 <= len(blocked) <= 64
+            or type(essential) is not list or not 1 <= len(essential) <= 64
+            or any(type(x) is not str or len(x) > 65 or "%" in x
+                   for x in blocked + essential)):
+        raise ListError("bounded explicit candidate prefixes and essential inventory required")
+    nets = tuple(ip_network(x, strict=True) for x in blocked)
+    if any(not n.is_global or n.is_multicast for n in nets):
+        raise ListError("candidate blocked prefixes must be eligible global addresses")
+    records = [RangeRecord(int(n.network_address), int(n.broadcast_address), n.version)
+               for n in nets]
+    plan = build_plan(records, essential=essential, directions=("in", "out"),
+                      lease_seconds=spec["lease_seconds"])
+    matrix = prepare_matrix(plan, spec["peers"])
+    # The essential case must demonstrate an actual exception to the input
+    # block, not simply test a peer that was never in the candidate block.
+    for family, group in matrix["peers"].items():
+        address = ip_address(group["essential"])
+        if not any(n.version == int(family) and address in n for n in nets):
+            raise ListError("essential peer must be subtracted from original blocked coverage")
+    return plan, matrix

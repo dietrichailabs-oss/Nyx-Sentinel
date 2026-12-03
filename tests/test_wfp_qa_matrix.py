@@ -1,8 +1,14 @@
 import unittest
+import json
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from hashlib import sha256
 from ipaddress import ip_network
 from nyx_sentinel.enforcement import build_plan
 from nyx_sentinel.ranges import RangeRecord, ListError
-from nyx_sentinel.wfp_qa_matrix import prepare_matrix
+from nyx_sentinel.wfp_qa_matrix import prepare_matrix, prepare_candidate
+from nyx_sentinel.lab_control import decode_plan
+from tools.prepare_wfp_candidate import write_candidate
 
 
 class WfpQaMatrixTests(unittest.TestCase):
@@ -41,3 +47,44 @@ class WfpQaMatrixTests(unittest.TestCase):
                 peers["4"][role] = address
                 with self.assertRaises((ListError, ValueError)):
                     prepare_matrix(self.plan, peers)
+
+    def candidate_spec(self):
+        return {"blocked_prefixes": ["8.8.8.0/29", "8.8.8.16/29",
+                                    "2606:4700::/125", "2606:4700::10/125"],
+                "essential": ["8.8.8.2/32", "2606:4700::2/128"],
+                "lease_seconds": 60, "peers": self.peers}
+
+    def test_candidate_exact_plan_and_essential_subtraction(self):
+        spec = self.candidate_spec()
+        plan, matrix = prepare_candidate(spec)
+        self.assertEqual(plan, self.plan)
+        self.assertEqual(matrix, prepare_matrix(plan, self.peers))
+        spec["essential"] = ["8.8.8.30/32", "2606:4700::2/128"]
+        spec["peers"] = {k: dict(v) for k, v in self.peers.items()}
+        spec["peers"]["4"]["essential"] = "8.8.8.30"
+        with self.assertRaisesRegex(ListError, "subtracted from original"):
+            prepare_candidate(spec)
+
+    def test_candidate_requires_exact_bounded_inputs(self):
+        for changed in ({"lease_seconds": 301}, {"blocked_prefixes": ["0.0.0.0/0"]},
+                        {"essential": []}, {"extra": True}):
+            with self.subTest(changed=changed), self.assertRaises((ListError, ValueError)):
+                prepare_candidate(dict(self.candidate_spec(), **changed))
+
+    def test_candidate_local_bundle_is_held_and_exclusive(self):
+        with TemporaryDirectory() as tmp:
+            out = Path(tmp) / "held"
+            receipt = write_candidate(self.candidate_spec(), out)
+            self.assertEqual(receipt["status"], "NOT_EXECUTED")
+            self.assertEqual(receipt["release"], "BLOCKED")
+            plan = decode_plan((out / "plan.json").read_bytes())
+            self.assertEqual(plan.digest, receipt["plan_digest"])
+            self.assertEqual(json.loads((out / "matrix.json").read_text())["plan_digest"], plan.digest)
+            for name, digest in receipt["files"].items():
+                self.assertEqual(sha256((out / name).read_bytes()).hexdigest(), digest)
+            with self.assertRaises(FileExistsError):
+                write_candidate(self.candidate_spec(), out)
+            bad = Path(tmp) / "bad"
+            with self.assertRaises(ListError):
+                write_candidate(dict(self.candidate_spec(), essential=[]), bad)
+            self.assertFalse(bad.exists())
