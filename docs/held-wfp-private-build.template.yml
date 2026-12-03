@@ -104,6 +104,19 @@ jobs:
           }
           if ((Hash (Join-Path $verify 'held-receipt.json')) -cne (Hash (Join-Path $held 'held-receipt.json'))) { throw 'Receipt mismatch' }
           (Hash $zip) | Set-Content -LiteralPath (Join-Path $env:RUNNER_TEMP 'Sentinel-WFP-REVIEW-ONLY.sha256.txt') -Encoding ascii
+          Write-Output "HELD_ZIP_SHA256=$(Hash $zip)"
+          Write-Output "BUILD_RESULT_SHA256=$(Hash $resultPath)"
+          foreach ($name in $names) { Write-Output "$name SHA256=$($result.binaries.$name.sha256)" }
+      - name: Recheck live destination visibility before upload
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $metadata = gh api "repos/$env:GITHUB_REPOSITORY"
+          if ($LASTEXITCODE -ne 0) { throw 'Destination visibility unavailable' }
+          $repo = $metadata | ConvertFrom-Json
+          if ($repo.private -ne $true -or $repo.visibility -cne 'private' -or $repo.fork -ne $false -or $repo.full_name -cne $env:GITHUB_REPOSITORY) { throw 'Private destination no longer verified' }
       - name: Retain private review package only
         if: success() && github.event.repository.private == true && github.event.repository.fork == false && github.repository_owner == 'dietrichailabs-oss' && github.repository != 'dietrichailabs-oss/Nyx-Sentinel' && inputs.approved_destination == github.repository
         uses: actions/upload-artifact@v4
