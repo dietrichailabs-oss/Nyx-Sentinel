@@ -61,7 +61,10 @@ source commit and independently reviewed policy digest. No approved plan is
 bundled; this command neither registers nor starts a service. The packaged
 `status-admin/status_provision.ps1` is a separately authorized administrator
 procedure, not part of the per-user installer. Hosted lifecycle testing uses
-that packaged script only after verifying its exact inventory. No distribution or end-user execution approval
+that packaged script only after verifying its exact inventory. The provisioning
+entry also refuses a mismatched administrator package before installation or
+removal. This is an additional consistency check, not a substitute for
+authenticating the script from the independently pinned receipt before running it. No distribution or end-user execution approval
 is implied; dependencies/notices, signing and physical acceptance remain held.
 
 ## Native acceptance (NOT RUN in M0.14)

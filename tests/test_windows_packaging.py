@@ -304,6 +304,18 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn('status_provision.ps1', smoke)
         self.assertNotIn('status_provision.ps1', build.RECIPE)
 
+    def test_production_entry_requires_pinned_administrator_package_before_mutation(self):
+        script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
+        smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
+        self.assertIn('Administrator package hash mismatch', script)
+        self.assertIn('Get-StatusInventory $adminRoot.FullName', script)
+        self.assertLess(script.index('Administrator package hash mismatch'),
+                        script.index('if ($RemoveStopped) {\n'))
+        self.assertLess(script.index('Administrator package hash mismatch'),
+                        script.index('New-Item -ItemType Directory -Path $stage'))
+        self.assertIn('Altered administrator package refused before provisioning PASS', smoke)
+        self.assertIn('WriteAllBytes($adminLicense,$licenseBytes)', smoke)
+
     def test_explicit_production_removal_requires_stopped_exact_identity(self):
         script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
         smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()

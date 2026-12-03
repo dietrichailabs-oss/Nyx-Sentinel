@@ -105,6 +105,20 @@ try {
             } catch { $refused = $_.Exception.Message -eq 'Independent receipt hash mismatch' }
             if (-not $refused -or (Test-Path -LiteralPath $stage) -or (FixtureService)) { throw 'Wrong receipt pin negative refused' }
             $refused = $false
+            # Deliberately change a non-executable packaged member; do not
+            # execute altered code. The actual provisioning entry must refuse.
+            $adminLicense = Join-Path $admin 'LICENSE'
+            $licenseBytes = [IO.File]::ReadAllBytes($adminLicense)
+            try {
+                [IO.File]::AppendAllText($adminLicense, 'fixture mismatch')
+                try {
+                    & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
+                } catch { $refused = $_.Exception.Message -eq 'Administrator package hash mismatch' }
+                if (-not $refused -or (Test-Path -LiteralPath $stage) -or (FixtureService) -or
+                    (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Altered administrator package negative refused' }
+            } finally { [IO.File]::WriteAllBytes($adminLicense,$licenseBytes) }
+            Write-Output 'Altered administrator package refused before provisioning PASS'
+            $refused = $false
             $wrongPlanDigest = if ($digest -ceq ('0' * 64)) { '1' * 64 } else { '0' * 64 }
             try {
                 & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $wrongPlanDigest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
