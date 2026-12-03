@@ -55,6 +55,14 @@ The output must be new and outside the checkout. The `NyxSentinelStatus` executa
 administrator provisioning script, instructions and project license), and adjacent
 `status-service-build.json` receipt are separate from the desktop installer.
 The receipt inventories the executable and administrator bundles separately.
+The status payload includes the project license. To include separately reviewed
+third-party text notices for the exact build environment, add
+`--notices C:\Engineering\ReviewedStatusNotices` to the status-only build command.
+The builder copies the exact text inventory into the service payload and records
+its hashes in the receipt. An omitted directory is explicitly recorded as
+`NOT PROVIDED`; a supplied directory is recorded as `NOT VERIFIED` because
+copying notices is not a license or completeness review. In both cases the
+engineering package remains release-blocked.
 Keep both in trusted administrator-controlled staging and compare every file
 against the independently pinned receipt before any authorized execution. Preserve the receipt SHA-256 independently along with the approved
 source commit and independently reviewed policy digest. No approved plan is

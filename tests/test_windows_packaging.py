@@ -249,6 +249,9 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertEqual(data['release'], 'BLOCKED')
         self.assertEqual(data['files'], build.inventory(dest / 'NyxSentinelStatus'))
         self.assertNotIn('status-service-build.json', data['files'])
+        self.assertEqual(data['files']['LICENSE'], build.digest(ROOT / 'LICENSE'))
+        self.assertEqual(data['notice_files'], {})
+        self.assertEqual(data['notice_review'], 'NOT PROVIDED')
         admin = dest / 'status-admin'
         self.assertEqual(set(data['administrator_files']), {'status_provision.ps1', 'INSTALL.md', 'LICENSE'})
         self.assertEqual(data['administrator_files'], build.inventory(admin))
@@ -256,6 +259,35 @@ class WindowsStagingTests(unittest.TestCase):
                          build.digest(ROOT / 'packaging/windows/status_provision.ps1'))
         self.assertNotIn('status_provision.ps1', data['files'])
         self.assertNotIn('NyxSentinelStatus.exe', data['administrator_files'])
+
+    def test_status_notices_exact_text_inventory_and_mutation_refusal(self):
+        notices = self.root / 'notices'
+        notices.mkdir()
+        (notices / 'Python-LICENSE.txt').write_bytes(b'synthetic license fixture')
+        expected = build.inventory(notices)
+        bundle = self.root / 'bundle'
+        bundle.mkdir()
+        self.assertEqual(build.copy_status_notices(bundle, notices, expected), expected)
+        self.assertEqual(build.inventory(bundle / 'ThirdPartyNotices'), expected)
+        (notices / 'Python-LICENSE.txt').write_bytes(b'changed')
+        with self.assertRaisesRegex(ValueError, 'changed before copy'):
+            build.copy_status_notices(bundle, notices, expected)
+
+    def test_status_notices_refuse_empty_binary_or_executable(self):
+        notices = self.root / 'notices'
+        notices.mkdir()
+        bundle = self.root / 'bundle'
+        bundle.mkdir()
+        with self.assertRaisesRegex(ValueError, 'nonempty'):
+            build.copy_status_notices(bundle, notices, {})
+        item = notices / 'notice.exe'
+        item.write_bytes(b'fixture')
+        with self.assertRaisesRegex(ValueError, 'plain text'):
+            build.copy_status_notices(bundle, notices, build.inventory(notices))
+        item.unlink()
+        (notices / 'notice.txt').write_bytes(b'binary\x00fixture')
+        with self.assertRaisesRegex(ValueError, 'not plain text'):
+            build.copy_status_notices(bundle, notices, build.inventory(notices))
 
     def test_status_build_refuses_unpinned_or_dirty_source_before_output(self):
         dest = self.root / 'status'

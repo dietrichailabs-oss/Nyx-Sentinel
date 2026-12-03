@@ -182,7 +182,38 @@ def build(dest, compiler, notices):
 
 
 
-def build_status(dest, source_commit):
+def copy_status_notices(bundle, notices, expected):
+    """Copy only bounded plain-text notices; never treat presence as approval."""
+    if not expected or len(expected) > 256:
+        raise ValueError('nonempty bounded status notices required')
+    if inventory(notices) != expected:
+        raise ValueError('status notices changed before copy')
+    for rel, sha in expected.items():
+        path = Path(rel)
+        if any(not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9_.-]*', part)
+               or part.endswith('.') for part in path.parts):
+            raise ValueError('invalid status notice filename')
+        if path.suffix.lower() not in ('', '.txt', '.md', '.rst'):
+            raise ValueError('status notices must be plain text')
+        src = notices / path
+        if not stat.S_ISREG(plain_stat(src).st_mode) or not 0 < src.stat().st_size <= 2 * 1024 * 1024:
+            raise ValueError('status notice size refused')
+        raw = src.read_bytes()
+        if len(raw) > 2 * 1024 * 1024 or hashlib.sha256(raw).hexdigest() != sha:
+            raise ValueError('status notice changed during copy')
+        content = raw.decode('utf-8-sig')
+        if any(ord(ch) < 32 and ch not in '\r\n\t' for ch in content):
+            raise ValueError('status notice is not plain text')
+        target = bundle / 'ThirdPartyNotices' / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        with target.open('xb') as stream:
+            stream.write(raw)
+    if inventory(bundle / 'ThirdPartyNotices') != expected or inventory(notices) != expected:
+        raise ValueError('status notice inventory changed')
+    return expected
+
+
+def build_status(dest, source_commit, notices=None):
     """Build the separately provisioned status-only service, never install or run it."""
     if type(source_commit) is not str or not re.fullmatch(r'[a-f0-9]{40}', source_commit):
         raise ValueError('exact source commit required')
@@ -195,6 +226,16 @@ def build_status(dest, source_commit):
                                        text=True, timeout=30).strip()
     if git('rev-parse', 'HEAD') != source_commit or git('status', '--porcelain', '--untracked-files=all'):
         raise ValueError('exact clean source checkout required')
+    notice_inventory = None
+    if notices is not None:
+        if not stat.S_ISDIR(plain_stat(notices).st_mode):
+            raise ValueError('reviewed status notices directory required')
+        notices = notices.resolve(strict=True)
+        if dest.is_relative_to(notices):
+            raise ValueError('output must be outside the notices directory')
+        notice_inventory = inventory(notices)
+        if not notice_inventory:
+            raise ValueError('reviewed status notices directory is empty')
     dest.mkdir(parents=False, exist_ok=False)
     spec = dest / 'spec'
     spec.mkdir()
@@ -206,6 +247,9 @@ def build_status(dest, source_commit):
                    cwd=SOURCE, timeout=1800, check=True)
     bundle = dest / 'NyxSentinelStatus'
     verify_x64_pe(bundle / 'NyxSentinelStatus.exe')
+    copy_regular(SOURCE / 'LICENSE', bundle / 'LICENSE')
+    if notice_inventory is not None:
+        copy_status_notices(bundle, notices, notice_inventory)
     files = inventory(bundle)
     if 'approved-plan.json' in files or 'NyxSentinelPreview.exe' in files:
         raise ValueError('status bundle must not include a plan or desktop executable')
@@ -220,7 +264,10 @@ def build_status(dest, source_commit):
     receipt = dest / 'status-service-build.json'
     write_json(receipt, {'mode': 'STATUS_ONLY', 'source_commit': source_commit,
                          'files': files, 'administrator_files': admin_files,
-                         'versions': versions, 'release': 'BLOCKED'})
+                         'versions': versions,
+                         'notice_files': notice_inventory or {},
+                         'notice_review': 'NOT VERIFIED' if notice_inventory else 'NOT PROVIDED',
+                         'release': 'BLOCKED'})
     return receipt
 
 
@@ -236,9 +283,9 @@ def main():
     args = p.parse_args()
     dest = args.output.absolute()
     if args.status_only:
-        if args.iscc or args.notices or not args.source_commit:
-            p.error('status-only requires --source-commit; no compiler or notices options')
-        print(build_status(dest, args.source_commit))
+        if args.iscc or not args.source_commit:
+            p.error('status-only requires --source-commit; no compiler option')
+        print(build_status(dest, args.source_commit, args.notices))
         return
     if args.source_commit:
         p.error('--source-commit requires --status-only')
