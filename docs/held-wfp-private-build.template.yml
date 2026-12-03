@@ -24,12 +24,21 @@ jobs:
           repository: dietrichailabs-oss/Nyx-Sentinel
           ref: b952844a0651588c04b1aa481134a2e369b875b8
           persist-credentials: false
+      # Keep the compiler collector on its existing 3.12 baseline; separately
+      # require the actual owner interpreter for the offline planner import.
+      - uses: actions/setup-python@v5
+        id: owner-python
+        with:
+          python-version: '3.13.14'
+          architecture: x64
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
           architecture: x64
       - name: Compile exact source and hold package without execution
         shell: pwsh
+        env:
+          OWNER_PYTHON: ${{ steps.owner-python.outputs.python-path }}
         run: |
           $ErrorActionPreference = 'Stop'
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
@@ -63,6 +72,26 @@ jobs:
             Copy-Item -LiteralPath $source -Destination $target
             if ((Hash $target) -cne $entry.sha256) { throw 'Copy mismatch' }
           }
+          # MSVC's default runtime may require separately installed DLLs. Inspect
+          # direct PE dependencies without launching either helper or copying DLLs.
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio/Installer/vswhere.exe'
+          if (-not (Test-Path -LiteralPath $vswhere -PathType Leaf)) { throw 'VS tool discovery unavailable' }
+          $candidates = @(& $vswhere -latest -products '*' -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe')
+          if ($LASTEXITCODE -ne 0 -or $candidates.Count -lt 1) { throw 'PE dependency inspector unavailable' }
+          $dumpbin = $candidates | Sort-Object | Select-Object -Last 1
+          if (-not (Test-Path -LiteralPath $dumpbin -PathType Leaf)) { throw 'PE dependency inspector missing' }
+          $inspectorHash = Hash $dumpbin
+          $dependencies = @{}
+          foreach ($name in $names) {
+            $target = Join-Path $held "$name.exe"
+            $lines = @(& $dumpbin /NOLOGO /DEPENDENTS $target)
+            if ($LASTEXITCODE -ne 0 -or (Hash $dumpbin) -cne $inspectorHash -or (Hash $target) -cne $result.binaries.$name.sha256) { throw 'Dependency inspection failed' }
+            $dlls = @($lines | ForEach-Object {
+              if ($_ -match '^\s+([A-Za-z0-9._-]+\.dll)\s*$') { $Matches[1].ToLowerInvariant() }
+            } | Sort-Object -Unique)
+            if ($dlls.Count -lt 1 -or $dlls.Count -gt 128) { throw 'Unexpected direct dependency inventory' }
+            $dependencies[$name] = $dlls
+          }
           Copy-Item -LiteralPath $manifest,$resultPath -Destination $held
           Copy-Item -LiteralPath 'LICENSE','docs/LITTLE_BRO_WFP_PREPARATION.md','docs/WFP_GROUPING_PROBE.md' -Destination $held
           # Little Bro has Python but no Git/CMake on PATH. Supply only the pinned
@@ -93,8 +122,9 @@ jobs:
           }
           # Import only the pinned offline planner on hosted Python; no helper launch,
           # no fixture creation, no network configuration, no firewall access.
-          python -I -B -c "import sys; sys.path.insert(0,sys.argv[1]); import tools.prepare_wfp_candidate; import tools.prepare_wfp_qa" $offlineCheck
-          if ($LASTEXITCODE -ne 0) { throw 'Offline planner import failed' }
+          if (-not (Test-Path -LiteralPath $env:OWNER_PYTHON -PathType Leaf)) { throw 'Exact owner interpreter missing' }
+          & $env:OWNER_PYTHON -I -B -c "import sys,struct; assert sys.version_info[:3] == (3,13,14) and struct.calcsize('P') == 8; sys.path.insert(0,sys.argv[1]); import tools.prepare_wfp_candidate; import tools.prepare_wfp_qa" $offlineCheck
+          if ($LASTEXITCODE -ne 0) { throw 'Exact owner Python offline planner import failed' }
           # The pinned preparation document contains future local-build instructions.
           # The wrapper below supersedes those for this package: nothing is executed.
           @'
@@ -107,10 +137,12 @@ jobs:
           not execution authorization. The nested offline-review-source.zip contains
           the exact pinned offline planner and its source dependencies; no Git,
           CMake or pip installation is needed to review those files. Do not run
-          them on Little Bro until separately reviewed; Python 3.13.14 compatibility
-          is not established by the hosted Python 3.12 import check. The native
-          execution wrapper is deliberately not included. Runtime dependency and
-          signing review remain outstanding. This is not the desktop installer.
+          them on Little Bro until separately reviewed. Hosted exact Python 3.13.14
+          import is not physical Windows compatibility or functional proof. The native
+          execution wrapper is deliberately not included. The receipt lists direct PE
+          DLL imports only; independent installed runtime/transitive dependency and
+          signing review remain outstanding. No redistributable DLLs are bundled.
+          This is not the desktop installer.
           '@ | Set-Content -LiteralPath (Join-Path $held 'READ-ME-FIRST.txt') -Encoding utf8
           $files = @(Get-ChildItem -LiteralPath $held -File | Sort-Object Name | ForEach-Object {
             @{ name = $_.Name; bytes = $_.Length; sha256 = (Hash $_.FullName) }
@@ -120,6 +152,10 @@ jobs:
             source_commit = $env:PIN
             source_manifest_sha256 = $env:SOURCE_MANIFEST_PIN
             build_result_sha256 = (Hash $resultPath)
+            offline_planner_import_python = '3.13.14-x64-hosted-only'
+            direct_pe_dependency_inspector_sha256 = $inspectorHash
+            direct_pe_dependencies = $dependencies
+            runtime_dependency_closure = 'NOT VERIFIED'
             run_id = $env:GITHUB_RUN_ID
             run_attempt = $env:GITHUB_RUN_ATTEMPT
             status = 'HELD_REVIEW_ONLY'
