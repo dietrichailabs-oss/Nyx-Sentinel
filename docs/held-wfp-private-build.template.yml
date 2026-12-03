@@ -65,6 +65,36 @@ jobs:
           }
           Copy-Item -LiteralPath $manifest,$resultPath -Destination $held
           Copy-Item -LiteralPath 'LICENSE','docs/LITTLE_BRO_WFP_PREPARATION.md','docs/WFP_GROUPING_PROBE.md' -Destination $held
+          # Little Bro has Python but no Git/CMake on PATH. Supply only the pinned
+          # standard-library offline planner closure, not any native execution wrapper.
+          $offlinePaths = @(
+            'nyx_sentinel/__init__.py',
+            'nyx_sentinel/enforcement.py',
+            'nyx_sentinel/lab_control.py',
+            'nyx_sentinel/policy.py',
+            'nyx_sentinel/ranges.py',
+            'nyx_sentinel/wfp_qa_matrix.py',
+            'tools/prepare_wfp_candidate.py',
+            'tools/prepare_wfp_qa.py'
+          )
+          $offlineZip = Join-Path $held 'offline-review-source.zip'
+          git archive --format=zip "--output=$offlineZip" $env:PIN @offlinePaths
+          if ($LASTEXITCODE -ne 0) { throw 'Offline source export failed' }
+          $offlineCheck = Join-Path $env:RUNNER_TEMP 'sentinel-offline-source-check'
+          Expand-Archive -LiteralPath $offlineZip -DestinationPath $offlineCheck -ErrorAction Stop
+          if (@(Get-ChildItem -LiteralPath $offlineCheck -Recurse -File -Force).Count -ne $offlinePaths.Count) { throw 'Offline source inventory mismatch' }
+          foreach ($relative in $offlinePaths) {
+            $file = Join-Path $offlineCheck $relative
+            if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw 'Offline source file missing' }
+            $expectedBlob = git rev-parse "$($env:PIN):$relative"
+            if ($LASTEXITCODE -ne 0) { throw 'Offline source blob unavailable' }
+            $actualBlob = git hash-object --no-filters -- $file
+            if ($LASTEXITCODE -ne 0 -or $actualBlob -cne $expectedBlob) { throw 'Offline source blob mismatch' }
+          }
+          # Import only the pinned offline planner on hosted Python; no helper launch,
+          # no fixture creation, no network configuration, no firewall access.
+          python -I -B -c "import sys; sys.path.insert(0,sys.argv[1]); import tools.prepare_wfp_candidate; import tools.prepare_wfp_qa" $offlineCheck
+          if ($LASTEXITCODE -ne 0) { throw 'Offline planner import failed' }
           # The pinned preparation document contains future local-build instructions.
           # The wrapper below supersedes those for this package: nothing is executed.
           @'
@@ -74,13 +104,18 @@ jobs:
           Separate isolated dual-stack peer and independent local recovery must be
           reviewed before any later explicit execution approval. No private IPs or logs
           belong in the public issue. The included documents are reference material,
-          not execution authorization. Runtime dependency and signing review remain
-          outstanding. This package is not the normal desktop installer.
+          not execution authorization. The nested offline-review-source.zip contains
+          the exact pinned offline planner and its source dependencies; no Git,
+          CMake or pip installation is needed to review those files. Do not run
+          them on Little Bro until separately reviewed; Python 3.13.14 compatibility
+          is not established by the hosted Python 3.12 import check. The native
+          execution wrapper is deliberately not included. Runtime dependency and
+          signing review remain outstanding. This is not the desktop installer.
           '@ | Set-Content -LiteralPath (Join-Path $held 'READ-ME-FIRST.txt') -Encoding utf8
           $files = @(Get-ChildItem -LiteralPath $held -File | Sort-Object Name | ForEach-Object {
             @{ name = $_.Name; bytes = $_.Length; sha256 = (Hash $_.FullName) }
           })
-          if ($files.Count -ne 8) { throw 'Unexpected held inventory' }
+          if ($files.Count -ne 9) { throw 'Unexpected held inventory' }
           @{
             source_commit = $env:PIN
             source_manifest_sha256 = $env:SOURCE_MANIFEST_PIN
@@ -97,7 +132,7 @@ jobs:
           Compress-Archive -Path (Join-Path $held '*') -DestinationPath $zip -ErrorAction Stop
           $verify = Join-Path $env:RUNNER_TEMP 'sentinel-held-verify'
           Expand-Archive -LiteralPath $zip -DestinationPath $verify -ErrorAction Stop
-          if (@(Get-ChildItem -LiteralPath $verify -Force).Count -ne 9) { throw 'Archive inventory mismatch' }
+          if (@(Get-ChildItem -LiteralPath $verify -Force).Count -ne 10) { throw 'Archive inventory mismatch' }
           foreach ($f in $files) {
             $p = Join-Path $verify $f.name
             if ((Hash $p) -cne $f.sha256 -or (Get-Item -LiteralPath $p).Length -ne $f.bytes) { throw 'Archive identity mismatch' }
