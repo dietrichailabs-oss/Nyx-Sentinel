@@ -303,6 +303,31 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertEqual(manifest['release'], 'BLOCKED')
         self.assertEqual(manifest['bundle_files'], build.inventory(dest / 'bundle' / build.APP))
 
+    def test_desktop_build_refuses_changed_frozen_payload_before_compiler(self):
+        compiler = self.root / 'ISCC.exe'
+        compiler.write_bytes(b'fixture')
+        notices = self.root / 'notices'
+        notices.mkdir()
+        (notices / 'LICENSE.txt').write_bytes(b'synthetic test notice')
+        dest = self.root / 'desktop'
+        def fake_build(command, **kwargs):
+            self.assertIn('PyInstaller', command)
+            app = dest / 'bundle' / build.APP
+            app.mkdir(parents=True)
+            (app / (build.APP + '.exe')).write_bytes(b'fixture')
+        original_copy = build.copy_status_notices
+        def changed_copy(app, source, expected):
+            original_copy(app, source, expected)
+            (app / (build.APP + '.exe')).write_bytes(b'changed')
+        with patch.object(build, 'require_native', return_value={}), \
+             patch.object(build.subprocess, 'run', side_effect=fake_build) as native, \
+             patch.object(build, 'verify_x64_pe'), \
+             patch.object(build, 'copy_status_notices', side_effect=changed_copy):
+            with self.assertRaisesRegex(ValueError, 'payload changed'):
+                build.build(dest, compiler, notices)
+            native.assert_called_once()
+        self.assertFalse((dest / 'installer').exists())
+
     def test_status_notices_exact_text_inventory_and_mutation_refusal(self):
         notices = self.root / 'notices'
         notices.mkdir()

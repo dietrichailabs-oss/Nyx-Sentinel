@@ -163,10 +163,16 @@ def build(dest, compiler, notices):
                     str(dest / 'desktop.spec')], cwd=dest, timeout=1800, check=True)
     app = dest / 'bundle' / APP
     verify_x64_pe(app / (APP + '.exe'))
+    frozen_inventory = inventory(app)
     copy_regular(dest / 'LICENSE', app / 'LICENSE')
     copy_regular(dest / 'INSTALL.md', app / 'README.txt')
     copy_status_notices(app, notices, notice_inventory)
+    expected = {**frozen_inventory, 'LICENSE': digest(dest / 'LICENSE'),
+                'README.txt': digest(dest / 'INSTALL.md'),
+                **{f'ThirdPartyNotices/{rel}': sha for rel, sha in notice_inventory.items()}}
     app_inventory = inventory(app)
+    if app_inventory != expected:
+        raise ValueError('desktop payload changed while adding distribution text')
     subprocess.run([str(compiler), str(dest / 'installer.iss')], cwd=dest, timeout=900, check=True)
     installer = dest / 'installer' / f'{APP}-{version(SOURCE)}-Windows-x64-Setup.exe'
     if not installer.is_file() or installer.stat().st_size == 0:

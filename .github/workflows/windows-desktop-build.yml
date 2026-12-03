@@ -59,6 +59,15 @@ jobs:
             & $py -I -m PyInstaller --clean --noconfirm --distpath "$stage\bundle" --workpath "$stage\work" "$stage\desktop.spec"
             if ($LASTEXITCODE) { exit $LASTEXITCODE }
           } finally { Pop-Location }
+          # Include a synthetic nested notice in the exact desktop payload before
+          # restricted smoke, then carry it unchanged through install/uninstall.
+          $desktopNotice = Join-Path $root 'desktop-notice-fixture'
+          New-Item -ItemType Directory -Path "$desktopNotice/nested" -Force | Out-Null
+          Set-Content -LiteralPath "$desktopNotice/nested/TEST-NOTICE.txt" -Value 'Synthetic engineering fixture; NOT a redistribution notice.' -Encoding ascii
+          & $py -I -c "import runpy,sys; from pathlib import Path; m=runpy.run_path(sys.argv[1]); n=Path(sys.argv[3]); m['copy_status_notices'](Path(sys.argv[2]),n,m['inventory'](n))" packaging/windows/build_preview.py "$stage/bundle/NyxSentinelPreview" $desktopNotice
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $noticeHash = (Get-FileHash -LiteralPath "$desktopNotice/nested/TEST-NOTICE.txt" -Algorithm SHA256).Hash
+          if ((Get-FileHash -LiteralPath "$stage/bundle/NyxSentinelPreview/ThirdPartyNotices/nested/TEST-NOTICE.txt" -Algorithm SHA256).Hash -cne $noticeHash) { throw 'Desktop notice hash mismatch' }
           # PE and bundle inventory only; no application, installer or helper invocation.
           & $py -I -c "import runpy,sys,json; from pathlib import Path; m=runpy.run_path(sys.argv[1]); root=Path(sys.argv[2]); m['verify_x64_pe'](root/'NyxSentinelPreview.exe'); print(json.dumps({'mode':'MONITOR_ONLY','pe':'x64 PE32+','files':m['inventory'](root),'runtime':'NOT RUN','installer':'NOT BUILT','redistribution':'NOT APPROVED'},indent=2))" packaging/windows/build_preview.py "$stage\bundle\NyxSentinelPreview" | Set-Content "$root\evidence\bundle-inventory.json"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -145,6 +154,7 @@ jobs:
           & $py -I -c $verifyBundle packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json" "$stage/LICENSE" "$stage/INSTALL.md"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Write-Output 'Tested bundle and exact compiled installer identity bound across installation PASS'
+          Write-Output 'Synthetic desktop notice included in exact installed inventory; redistribution BLOCKED'
           # No installer or bundle binary is retained in the CI artifact.
           Remove-Item -LiteralPath $installer.FullName -Force
           if (Test-Path -LiteralPath $installer.FullName) { throw 'Installer disposal unconfirmed' }
