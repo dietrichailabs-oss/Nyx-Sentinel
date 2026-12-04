@@ -1,0 +1,78 @@
+name: Sentinel IPFire read-only dataset research
+on:
+  push:
+    branches: [research/ipfire-location-readonly]
+    paths: ['.github/workflows/ipfire-location-research.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Download and extract distribution verifier without installing
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          mkdir -p ipfire-research/root
+          cd ipfire-research
+          apt-get download location python3-location libloc1t64
+          for package in *.deb; do
+            dpkg-deb -f "$package" Package Version
+            sha256sum "$package"
+            dpkg-deb -x "$package" root
+          done
+          test -f root/var/lib/location/signing-key.pem
+          sha256sum root/var/lib/location/signing-key.pem
+      - name: Verify signed snapshot and measure country exports
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ipfire-research"
+          export PYTHONPATH="$PWD/root/usr/lib/python3/dist-packages"
+          export LD_LIBRARY_PATH="$PWD/root/usr/lib/x86_64-linux-gnu"
+          key="$PWD/root/var/lib/location/signing-key.pem"
+          curl --fail --silent --show-error --proto '=https' --max-time 90 --max-filesize 33554432 -o snapshot.xz https://location.ipfire.org/databases/1/location.db.xz
+          sha256sum snapshot.xz
+          /usr/bin/python3 - <<'PY'
+          import lzma, pathlib
+          with lzma.open("snapshot.xz", "rb") as f, open("snapshot.db", "wb") as out:
+              total = 0
+              while chunk := f.read(1024 * 1024):
+                  total += len(chunk)
+                  if total > 128 * 1024 * 1024:
+                      raise SystemExit("decompressed snapshot exceeds research bound")
+                  out.write(chunk)
+          print("database_bytes", pathlib.Path("snapshot.db").stat().st_size)
+          PY
+          sha256sum snapshot.db
+          loc() { /usr/bin/python3 "$PWD/root/usr/bin/location" --database "$PWD/snapshot.db" --public-key "$key" "$@"; }
+          loc verify
+          loc version
+          for country in CN RU US; do
+            for family in ipv4 ipv6; do
+              loc list-networks-by-cc --family="$family" --format=list "$country" > "$country-$family.txt"
+            done
+          done
+          /usr/bin/python3 - <<'PY'
+          import ipaddress as ip, json, pathlib, resource
+          report = {}
+          for cc in ("CN", "RU", "US"):
+              report[cc] = {}
+              for version in (4, 6):
+                  raw = pathlib.Path(f"{cc}-ipv{version}.txt").read_text().splitlines()
+                  networks = [ip.ip_network(line.strip(), strict=True) for line in raw if line.strip()]
+                  if not networks or any(n.version != version for n in networks):
+                      raise SystemExit("invalid or empty country export")
+                  canonical = list(ip.collapse_addresses(networks))
+                  if version == 6:
+                      special = ip.ip_network("2002::/16")
+                      overlap = sum(min(int(n.broadcast_address), int(special.broadcast_address)) - max(int(n.network_address), int(special.network_address)) + 1 for n in canonical if n.overlaps(special))
+                  else:
+                      overlap = 0
+                  report[cc][str(version)] = {"export_prefixes": len(networks), "canonical_prefixes": len(canonical), "union_addresses": str(sum(n.num_addresses for n in canonical)), "overlap_6to4_addresses": str(overlap)}
+          print(json.dumps(report, sort_keys=True))
+          print("aggregate_python_peak_rss_kib", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+          PY
+          echo "RESEARCH ONLY: no source admission, policy rendering or enforcement; freshness, tamper/wrong-key negatives and independent key pin still require review."
