@@ -123,3 +123,35 @@ class RegistryCoverageTests(unittest.TestCase):
         self.assertEqual(report["status"], "NOT_CORROBORATED")
         self.assertEqual(report["source_sha256"], sha256(raw).hexdigest())
         self.assertEqual(report["strict_country_admission"]["status"], "PASS_STRICT_PARSE_ONLY")
+
+
+    def test_afrinic_count_failure_diagnostic_cannot_replace_primary(self):
+        from unittest.mock import patch
+        from tools.assess_registry_coverage import count_receipt, dated_afrinic_diagnostic, assess_country
+        from hashlib import sha256
+        good = (b"2|afrinic|20261203|1|19800101|20261203|+0000\n"
+                b"afrinic|*|ipv4|*|1|summary\n"
+                b"afrinic|ZA|ipv4|8.0.0.0|16777216|20200101|allocated|opaque\n")
+        bad = good + b"afrinic||ipv4|9.0.0.0|16777216|20200101|reserved|opaque\n"
+        with self.assertRaisesRegex(ValueError, "record count overflow"):
+            parse_snapshot(bad, "afrinic", today=date(2026, 12, 4))
+        receipt = count_receipt(bad)
+        self.assertEqual(receipt["header_records"], 1)
+        self.assertEqual(receipt["observed_records"], 2)
+        self.assertEqual(receipt["observed_by_status"], {"allocated": 1, "reserved": 1})
+        self.assertNotIn("opaque", json.dumps(receipt))
+        with patch("tools.assess_registry_coverage.fetch", return_value=good) as fetch:
+            entry, alternative = dated_afrinic_diagnostic(
+                {"sha256": sha256(bad).hexdigest()}, date(2026, 12, 4))
+        self.assertIn("/2026/delegated-afrinic-extended-20261203", fetch.call_args.args[0])
+        self.assertEqual(entry["end_date"], "2026-12-03")
+        self.assertFalse(entry["same_bytes_as_latest"])
+        snapshots = tuple(Snapshot(name, date(2026, 12, 3), "0" * 64, ())
+                          for name in sorted(REGISTRIES - {"afrinic"}))
+        raw = json.dumps({"countryCode": "US", "prefixes": {
+            "ipv4": ["8.8.8.0/24"], "ipv6": []}}).encode()
+        primary = assess_country(raw, "US", snapshots)
+        diagnostic = assess_country(raw, "US", snapshots + (alternative,))
+        self.assertEqual(primary["status"], "NOT_CORROBORATED")
+        self.assertEqual(diagnostic["status"], "NO_BROAD_PREFIXES")
+        self.assertEqual(primary["source_sha256"], diagnostic["source_sha256"])
