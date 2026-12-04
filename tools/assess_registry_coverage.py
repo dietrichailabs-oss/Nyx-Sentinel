@@ -11,7 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 from urllib.request import build_opener, HTTPRedirectHandler, Request
 
-from nyx_sentinel.country import download_country
+from nyx_sentinel.country import CountryError, download_country, parse_country
 from nyx_sentinel.registry_coverage import (
     MAX_REGISTRY_BYTES, parse_snapshot, broad_prefix_evidence,
 )
@@ -39,6 +39,37 @@ def fetch(url):
         return response.read(MAX_REGISTRY_BYTES + 1)
 
 
+
+def assess_country(raw: bytes, code: str, snapshots: tuple) -> dict:
+    """Bind corroboration and unchanged strict admission to the same bytes.
+
+    Independent results: a registration match cannot admit a rejected feed.
+    No staging, subset creation, or change to a country admission ceiling.
+    """
+    digest = sha256(raw).hexdigest()
+    try:
+        evidence = broad_prefix_evidence(raw, code, snapshots)
+    except Exception as exc:
+        evidence = {"country": code, "status": "NOT_CORROBORATED",
+                    "error_type": type(exc).__name__, "error": str(exc)[:240]}
+    if evidence.get("source_sha256", digest) != digest:
+        raise ValueError("registry evidence source digest mismatch")
+    evidence["source_sha256"] = digest
+    evidence["source_bytes"] = len(raw)
+    try:
+        feed = parse_country(raw, code)
+    except CountryError as exc:
+        admission = {"status": "REFUSED", "reason": str(exc)[:240]}
+    else:
+        if feed.digest != digest:
+            raise ValueError("strict admission source digest mismatch")
+        admission = {"status": "PASS_STRICT_PARSE_ONLY",
+                     "ipv4": len(feed.ipv4), "ipv6": len(feed.ipv6),
+                     "discarded_records": feed.discarded}
+    evidence["strict_country_admission"] = admission
+    return evidence
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--report", type=Path, required=True)
@@ -63,7 +94,7 @@ def main():
             entry.update(error_type=type(exc).__name__, error=str(exc)[:240])
     for code in ("CN", "RU", "US"):
         try:
-            report["countries"].append(broad_prefix_evidence(
+            report["countries"].append(assess_country(
                 download_country(code, timeout=30), code, tuple(snapshots)))
         except Exception as exc:
             report["countries"].append({"country": code, "status": "NOT_CORROBORATED",
