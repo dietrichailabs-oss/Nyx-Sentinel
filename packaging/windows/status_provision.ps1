@@ -76,7 +76,7 @@ function Confirm-StatusItem($item) {
         throw 'Status custody refused'
     }
 }
-function Get-StatusInventory([string]$root) {
+function Get-StatusInventory([string]$root,[switch]$RequireNonemptyDirectories) {
     $base = Assert-PlainPath $root
     if (-not $base.PSIsContainer) { throw 'Expected bundle directory' }
     $pending = [Collections.Generic.Stack[IO.DirectoryInfo]]::new()
@@ -84,7 +84,9 @@ function Get-StatusInventory([string]$root) {
     $files = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
     $count = 0
     while ($pending.Count) {
-        foreach ($item in (Get-ChildItem -LiteralPath ($pending.Pop().FullName) -Force)) {
+        $children = @(Get-ChildItem -LiteralPath ($pending.Pop().FullName) -Force)
+        if ($RequireNonemptyDirectories -and $children.Count -eq 0) { throw 'Unexpected empty status directory' }
+        foreach ($item in $children) {
             if (++$count -gt 10000 -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw 'Bundle object refused' }
             if ($item.PSIsContainer) { $pending.Push($item); continue }
             $key = [IO.Path]::GetRelativePath($base.FullName,$item.FullName).Replace('\','/')
@@ -149,7 +151,7 @@ if ($RemoveOrphaned) {
     Assert-OrphanedStatusAbsent
     $base = Assert-PlainPath $stage
     Confirm-StatusItem $base
-    $installed = Get-StatusInventory $stage
+    $installed = Get-StatusInventory $stage -RequireNonemptyDirectories
     $planHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($planBytes)).ToLowerInvariant()
     if (-not $installed.ContainsKey('approved-plan.json') -or $installed['approved-plan.json'] -cne $planHash) {
         throw 'Exact approved plan required for orphan recovery'
@@ -174,7 +176,7 @@ if ($RemoveStopped) {
         $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0) { throw 'Exact stopped status service required for removal' }
     $base = Assert-PlainPath $stage
     Confirm-StatusItem $base
-    $installed = Get-StatusInventory $stage
+    $installed = Get-StatusInventory $stage -RequireNonemptyDirectories
     $planHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($planBytes)).ToLowerInvariant()
     if (-not $installed.ContainsKey('approved-plan.json') -or $installed['approved-plan.json'] -cne $planHash) {
         throw 'Exact approved plan required for removal'
