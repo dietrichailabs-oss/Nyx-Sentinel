@@ -31,6 +31,13 @@ $stage = Join-Path $parent 'NyxSentinel'
 $created = $false
 $registered = $false
 function Get-StatusService { Get-CimInstance Win32_Service -Filter "Name='NyxSentinelStatus'" }
+function Assert-StatusProcessAbsent {
+    # SCM PID zero alone does not exclude a separately launched status process.
+    # Conservatively refuse any matching image name, even outside the install.
+    if (Get-CimInstance Win32_Process -Filter "Name='NyxSentinelStatus.exe'") {
+        throw 'Status process present; payload retained'
+    }
+}
 function Assert-PlainPath([string]$path) {
     $item = Get-Item -LiteralPath $path -Force
     $current = $item
@@ -107,6 +114,7 @@ function Confirm-StatusInventory($actual,$expected) {
 $null = Assert-PlainPath $parent
 if (-not $RemoveStopped -and -not $RemoveOrphaned -and ((Test-Path -LiteralPath $stage) -or (Get-StatusService) -or
     (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name"))) { throw 'Existing status installation refused' }
+if (-not $RemoveStopped -and -not $RemoveOrphaned) { Assert-StatusProcessAbsent }
 $source = Assert-PlainPath $ServiceBundle
 if (-not $source.PSIsContainer -or $source.Name -cne 'NyxSentinelStatus') { throw 'Exact status bundle required' }
 $receiptBytes = Read-BoundedFile $BuildReceipt (4MB)
@@ -174,6 +182,7 @@ if ($RemoveStopped) {
     if (-not $cfg -or $cfg.StartName -ne 'LocalSystem' -or $cfg.StartMode -ne 'Manual' -or
         $cfg.ServiceType -ne 'Own Process' -or $cfg.PathName -cne $binaryPath -or
         $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0) { throw 'Exact stopped status service required for removal' }
+    Assert-StatusProcessAbsent
     $base = Assert-PlainPath $stage
     Confirm-StatusItem $base
     $installed = Get-StatusInventory $stage -RequireNonemptyDirectories
@@ -186,9 +195,12 @@ if ($RemoveStopped) {
     # Inventory traversal above refused all reparse objects before recursive enumeration.
     foreach ($item in (Get-ChildItem -LiteralPath $stage -Force -Recurse)) { Confirm-StatusItem $item }
     $cfg = Get-StatusService
-    if (-not $cfg -or $cfg.PathName -cne $binaryPath -or $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0) {
+    if (-not $cfg -or $cfg.StartName -ne 'LocalSystem' -or $cfg.StartMode -ne 'Manual' -or
+        $cfg.ServiceType -ne 'Own Process' -or $cfg.PathName -cne $binaryPath -or
+        $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0) {
         throw 'Status service changed before removal'
     }
+    Assert-StatusProcessAbsent
     & sc.exe delete $name | Out-Null
     if ($LASTEXITCODE -ne 0) { throw 'Status service deletion refused' }
     $end = [DateTime]::UtcNow.AddSeconds(10)
@@ -196,6 +208,7 @@ if ($RemoveStopped) {
         if ([DateTime]::UtcNow -ge $end) { throw 'Status service deletion unconfirmed; payload retained' }
         Start-Sleep -Milliseconds 100
     }
+    Assert-StatusProcessAbsent
     Remove-Item -LiteralPath $stage -Recurse -Force
     if (Test-Path -LiteralPath $stage) { throw 'Status payload removal unconfirmed' }
     Write-Output 'REMOVED STOPPED STATUS ONLY; firewall NOT RUN'
@@ -235,6 +248,10 @@ try {
         if ($check.ExitCode -ne 0) { throw 'Provisioning approved plan preflight refused' }
     } finally { $check.Dispose() }
     $binaryPath = '"' + $exe + '" --scm ' + $name + ' ' + $ClientSid + ' ' + $ApprovedDigest
+    Assert-StatusProcessAbsent
+    if ((Get-StatusService) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) {
+        throw 'Status service appeared before registration'
+    }
     New-Service -Name $name -BinaryPathName $binaryPath -StartupType Manual | Out-Null
     $registered = $true
     $cfg = Get-StatusService
@@ -257,6 +274,12 @@ try {
         }
     }
     if ($created) {
+        # A failed New-Service call or failed preflight termination can leave
+        # an object even when the local success flag was never set.
+        if ((Get-StatusService) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) {
+            throw 'Provisioning rollback requires absent SCM identity; payload retained'
+        }
+        Assert-StatusProcessAbsent
         Remove-Item -LiteralPath $stage -Recurse -Force
         if (Test-Path -LiteralPath $stage) { throw 'Provisioning payload rollback unconfirmed' }
     }

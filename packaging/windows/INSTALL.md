@@ -90,7 +90,12 @@ firewall settings. The independently supplied approved plan and receipt must be
 retained from the original installation. Serialize administrator maintenance;
 partial or mixed payloads remain held for individual review. Both removal modes
 also refuse unexpected empty directories: the pinned file inventory does not
-authorize deleting unrelated directory objects. This is a held
+authorize deleting unrelated directory objects. Provisioning and stopped-service
+removal also refuse an existing process named NyxSentinelStatus.exe (even
+outside the installation); a stopped SCM entry alone is not proof of process
+absence. If rollback cannot prove the SCM identity and process are absent,
+retain the payload for individual administrator review rather than delete it.
+No process is stopped by these guards. This is a held
 engineering procedure, not authorization to run it on a physical machine.
 
 ## Native acceptance (NOT RUN in M0.14)

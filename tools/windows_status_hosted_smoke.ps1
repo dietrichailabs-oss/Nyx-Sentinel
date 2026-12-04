@@ -65,6 +65,50 @@ function Confirm-BuildInventory($actual) {
         if (-not $expected.files.Contains($normalized) -or $expected.files[$normalized] -cnotmatch '^[a-f0-9]{64}$' -or $files[$key].ToLowerInvariant() -cne $expected.files[$normalized]) { throw 'Status bundle identity mismatch' }
     }
 }
+function Invoke-WithStatusNameFixture([scriptblock]$body) {
+    # A disposable same-name process tests the guard without running any held
+    # status or WFP executable. The copied OS command interpreter only waits
+    # on a private stdin pipe; it makes no network or firewall changes.
+    $folder = "$Scratch-live-image-" + [Guid]::NewGuid().ToString('N')
+    if (Test-Path -LiteralPath $folder) { throw 'Live image fixture collision' }
+    New-Item -ItemType Directory -Path $folder | Out-Null
+    $process = $null
+    $fixture = Join-Path $folder 'NyxSentinelStatus.exe'
+    try {
+        Copy-Item -LiteralPath (Join-Path ([Environment]::SystemDirectory) 'cmd.exe') -Destination $fixture
+        $info = [Diagnostics.ProcessStartInfo]::new()
+        $info.FileName = $fixture
+        $info.Arguments = '/d /q /c "set /p sentinel_fixture="'
+        $info.WorkingDirectory = $folder
+        $info.UseShellExecute = $false
+        $info.CreateNoWindow = $true
+        $info.RedirectStandardInput = $true
+        $process = [Diagnostics.Process]::Start($info)
+        $end = [DateTime]::UtcNow.AddSeconds(5)
+        do {
+            if ($process.HasExited) { throw 'Live image fixture exited early' }
+            $observed = Get-CimInstance Win32_Process -Filter "ProcessId=$($process.Id) AND Name='NyxSentinelStatus.exe'"
+            if ($observed) { break }
+            Start-Sleep -Milliseconds 50
+        } while ([DateTime]::UtcNow -lt $end)
+        if (-not $observed) { throw 'Live image fixture not observed' }
+        & $body
+        if ($process.HasExited) { throw 'Live image fixture was unexpectedly stopped' }
+    } finally {
+        if ($process) {
+            if (-not $process.HasExited) {
+                $process.StandardInput.Close()
+                if (-not $process.WaitForExit(5000)) {
+                    $process.Kill()
+                    if (-not $process.WaitForExit(5000)) { throw 'Live image fixture cleanup unconfirmed' }
+                }
+            }
+            $process.Dispose()
+        }
+        if (Test-Path -LiteralPath $fixture -PathType Leaf) { Remove-Item -LiteralPath $fixture -Force }
+        Remove-Item -LiteralPath $folder
+    }
+}
 function Inventory($root) {
     $items = @(Get-Item -LiteralPath $root) + @(Get-ChildItem -LiteralPath $root -Force -Recurse)
     $result = [ordered]@{}
@@ -303,6 +347,15 @@ try {
                 & $provision -RemoveOrphaned -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE ORPHANED STATUS PAYLOAD ONLY'
             } catch { $refused = $_.Exception.Message -eq 'Orphan recovery requires absent service and process' }
             if (-not $refused -or -not (FixtureService) -or (Inventory $stage) -ne $provisioned) { throw 'Orphan recovery registered service negative failed' }
+            Invoke-WithStatusNameFixture {
+                $refused = $false
+                try {
+                    & $provision -RemoveStopped -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE STOPPED STATUS ONLY'
+                } catch { $refused = $_.Exception.Message -eq 'Status process present; payload retained' }
+                $cfg = FixtureService
+                if (-not $refused -or -not $cfg -or $cfg.State -ne 'Stopped' -or (Inventory $stage) -ne $provisioned) { throw 'RemoveStopped live image negative failed' }
+                Write-Output 'RemoveStopped live image refused without mutation PASS'
+            }
             # A file-only inventory cannot authorize deletion of an extra empty directory.
             $extra = Join-Path $stage 'unexpected-empty-fixture'
             if (Test-Path -LiteralPath $extra) { throw 'Empty directory fixture collision' }
@@ -325,6 +378,14 @@ try {
             # New recovery fixture: leave protected payload after deleting the
             # inactive service, without starting it.
             $phase = 'orphan_recovery'
+            Invoke-WithStatusNameFixture {
+                $refused = $false
+                try {
+                    & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
+                } catch { $refused = $_.Exception.Message -eq 'Status process present; payload retained' }
+                if (-not $refused -or (FixtureService) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Provision live image negative failed' }
+                Write-Output 'Provision live image refused without mutation PASS'
+            }
             & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
             $stageCreated = $true
             $serviceRegistered = $true

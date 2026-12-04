@@ -445,6 +445,20 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn('Orphan recovery changed plan negative failed', smoke)
         self.assertIn('exact inactive orphan payload removed PASS', smoke)
 
+    def test_provision_and_stopped_removal_refuse_live_status_process(self):
+        script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
+        smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
+        removal = script.split('if ($RemoveStopped) {\n', 1)[1].split('\ntry {', 1)[0]
+        self.assertIn("Name='NyxSentinelStatus.exe'", script)
+        self.assertLess(removal.index('Assert-StatusProcessAbsent'), removal.index('sc.exe delete'))
+        self.assertLess(removal.rindex('Assert-StatusProcessAbsent'), removal.index('Remove-Item'))
+        self.assertIn('if (-not $RemoveStopped -and -not $RemoveOrphaned) { Assert-StatusProcessAbsent }', script)
+        rollback = script.split('if ($created) {', 1)[1]
+        self.assertLess(rollback.index('Provisioning rollback requires absent SCM identity'), rollback.index('Remove-Item'))
+        self.assertLess(rollback.index('Assert-StatusProcessAbsent'), rollback.index('Remove-Item'))
+        self.assertIn('RemoveStopped live image refused without mutation PASS', smoke)
+        self.assertIn('Provision live image refused without mutation PASS', smoke)
+
     def test_removal_refuses_unexpected_empty_directories(self):
         script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
         smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
