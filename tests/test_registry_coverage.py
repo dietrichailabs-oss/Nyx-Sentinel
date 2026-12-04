@@ -155,3 +155,27 @@ class RegistryCoverageTests(unittest.TestCase):
         self.assertEqual(primary["status"], "NOT_CORROBORATED")
         self.assertEqual(diagnostic["status"], "NO_BROAD_PREFIXES")
         self.assertEqual(primary["source_sha256"], diagnostic["source_sha256"])
+
+    def test_incomplete_registry_reports_exact_unverified_union_without_proof(self):
+        from unittest.mock import patch
+        from tools.assess_registry_coverage import assess_country
+        raw = json.dumps({"countryCode": "US", "prefixes": {
+            "ipv4": ["8.0.0.0/7", "8.0.0.0/8", "15.0.0.0/24"],
+            "ipv6": ["2400::/27", "2600::/32"]}}).encode()
+        with self.assertRaisesRegex(ValueError, "all five distinct"):
+            broad_prefix_evidence(raw, "US", ())
+        with patch("nyx_sentinel.registry_coverage._prove",
+                   side_effect=AssertionError("partial proof forbidden")):
+            report = assess_country(raw, "US", ())
+        self.assertEqual(report["status"], "NOT_CORROBORATED")
+        self.assertEqual(report["strict_country_admission"]["status"], "REFUSED")
+        self.assertTrue(report["registry_evidence_error"])
+        self.assertTrue(all(c["result"] == "REGISTRY_EVIDENCE_UNAVAILABLE"
+                            for c in report["broad_checks"]))
+        for family, partition in report["disjoint_provider_union_partition"].items():
+            self.assertEqual(partition["corroborated_broad"]["addresses"], "0")
+            self.assertEqual(partition["unverified_broad"]["prefix_count"], 1)
+            self.assertEqual(sum(int(v["addresses"]) for v in partition.values()),
+                             int(report["raw_union_addresses"][family]))
+        self.assertEqual(report["disjoint_provider_union_partition"]["4"]
+                         ["unverified_broad"]["prefixes"], ["8.0.0.0/7"])

@@ -123,7 +123,8 @@ def _prove(net, country: str, rows: tuple[Allocation, ...]) -> str:
     return "CORROBORATED_REGISTRATION" if cursor == hi + 1 else "UNCOVERED"
 
 
-def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, ...]) -> dict:
+def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, ...], *,
+                          report_unavailable: bool = False) -> dict:
     """Inspect raw AND collapsed provider coverage without authorizing it.
 
     No splitting to evade prefix limits. Retain the original provider digest
@@ -131,10 +132,13 @@ def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, .
     aggregate caps and policy compilation still apply separately.
     """
     country = check_code(country)
+    registry_error = None
     if len(snapshots) != len(REGISTRIES) or {s.registry for s in snapshots} != REGISTRIES:
-        raise ValueError("all five distinct RIR snapshots required")
-    if (max(s.end_date for s in snapshots) - min(s.end_date for s in snapshots)).days > 2:
-        raise ValueError("registry snapshot dates too far apart")
+        registry_error = "all five distinct RIR snapshots required"
+    elif (max(s.end_date for s in snapshots) - min(s.end_date for s in snapshots)).days > 2:
+        registry_error = "registry snapshot dates too far apart"
+    if registry_error and not report_unavailable:
+        raise ValueError(registry_error)
     if not 0 < len(raw) <= MAX_DOWNLOAD_BYTES:
         raise ValueError("provider byte budget")
     data = json.loads(raw.decode("utf-8"), object_pairs_hook=_pairs_without_duplicates)
@@ -155,7 +159,9 @@ def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, .
     count = sum(map(len, networks.values()))
     if not 0 < count <= MAX_PREFIXES_PER_COUNTRY:
         raise ValueError("provider aggregate prefix budget")
-    rows = tuple(r for s in snapshots for r in s.records)
+    # An incomplete registry set can describe provider coverage only; never
+    # attempt positive proof using partial or incompatible registry evidence.
+    rows = () if registry_error else tuple(r for s in snapshots for r in s.records)
     checks = []
     union_sizes = {}
     partition = {}
@@ -167,7 +173,8 @@ def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, .
             raise ValueError("broad evidence work budget")
         outcomes = {}
         for net in sorted(broad):
-            outcomes[net] = _prove(net, country, rows)
+            outcomes[net] = ("REGISTRY_EVIDENCE_UNAVAILABLE" if registry_error
+                             else _prove(net, country, rows))
             checks.append({"prefix": str(net), "addresses": str(net.num_addresses),
                            "result": outcomes[net]})
         # The canonical provider union is disjoint. Partition it without
@@ -201,7 +208,9 @@ def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, .
             "raw_prefix_count": count, "raw_union_addresses": union_sizes,
             "broad_checks": checks,
             "disjoint_provider_union_partition": partition,
-            "status": ("CORROBORATED_BROAD_ONLY" if checks and all(
-                c["result"] == "CORROBORATED_REGISTRATION" for c in checks)
-                else "NOT_CORROBORATED" if checks else "NO_BROAD_PREFIXES"),
+            "registry_evidence_error": registry_error,
+            "status": ("NOT_CORROBORATED" if registry_error else
+                       "CORROBORATED_BROAD_ONLY" if checks and all(
+                           c["result"] == "CORROBORATED_REGISTRATION" for c in checks)
+                       else "NOT_CORROBORATED" if checks else "NO_BROAD_PREFIXES"),
             "scope": "registry allocation only; no geographic, policy or native qualification"}

@@ -98,7 +98,7 @@ def assess_country(raw: bytes, code: str, snapshots: tuple) -> dict:
     """
     digest = sha256(raw).hexdigest()
     try:
-        evidence = broad_prefix_evidence(raw, code, snapshots)
+        evidence = broad_prefix_evidence(raw, code, snapshots, report_unavailable=True)
     except Exception as exc:
         evidence = {"country": code, "status": "NOT_CORROBORATED",
                     "error_type": type(exc).__name__, "error": str(exc)[:240]}
