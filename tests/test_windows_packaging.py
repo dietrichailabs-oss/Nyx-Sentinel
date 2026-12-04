@@ -445,6 +445,14 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn('Orphan recovery changed plan negative failed', smoke)
         self.assertIn('exact inactive orphan payload removed PASS', smoke)
 
+    def test_removal_refuses_unexpected_empty_directories(self):
+        script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
+        smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
+        self.assertIn("$RequireNonemptyDirectories -and $children.Count -eq 0", script)
+        self.assertEqual(script.count('$installed = Get-StatusInventory $stage -RequireNonemptyDirectories'), 2)
+        for mode in ('RemoveStopped', 'RemoveOrphaned'):
+            self.assertIn(f'{mode} extra directory refused without mutation PASS', smoke)
+
     def test_status_configuration_requires_explicit_digest_and_local_identity(self):
         from nyx_sentinel import windows_status
         from unittest.mock import Mock
