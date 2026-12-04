@@ -88,7 +88,9 @@ changed plan, changed inventory, or unprotected/reparse object. This mode does
 not launch a helper, validate a new policy, register/delete a service, or touch
 firewall settings. The independently supplied approved plan and receipt must be
 retained from the original installation. Serialize administrator maintenance;
-partial or mixed payloads remain held for individual review. This is a held
+partial or mixed payloads remain held for individual review. Both removal modes
+also refuse unexpected empty directories: the pinned file inventory does not
+authorize deleting unrelated directory objects. This is a held
 engineering procedure, not authorization to run it on a physical machine.
 
 ## Native acceptance (NOT RUN in M0.14)
