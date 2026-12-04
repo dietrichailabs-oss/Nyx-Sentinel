@@ -75,4 +75,52 @@ jobs:
           print(json.dumps(report, sort_keys=True))
           print("aggregate_python_peak_rss_kib", resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
           PY
-          echo "RESEARCH ONLY: no source admission, policy rendering or enforcement; freshness, tamper/wrong-key negatives and independent key pin still require review."
+          echo "RESEARCH ONLY: no source admission, policy rendering or enforcement."
+      - name: Verify freshness and reject invalid signatures (research only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ipfire-research"
+          export PYTHONPATH="$PWD/root/usr/lib/python3/dist-packages"
+          export LD_LIBRARY_PATH="$PWD/root/usr/lib/x86_64-linux-gnu"
+          key="$PWD/root/var/lib/location/signing-key.pem"
+          echo "c9b397a24e93db4ff71044011d836d6b74b5432aa4076c80c8b6df9d8494ba41  $key" | sha256sum --check
+          echo "Observed distribution key pinned for this research only; independent provenance not established."
+          loc() { /usr/bin/python3 "$PWD/root/usr/bin/location" "$@"; }
+          loc --database "$PWD/snapshot.db" --public-key "$key" version > version.txt
+          /usr/bin/python3 - <<'PY'
+          from datetime import datetime, timezone
+          from email.utils import parsedate_to_datetime
+          from pathlib import Path
+          stamp = parsedate_to_datetime(Path("version.txt").read_text().strip())
+          if stamp.tzinfo is None:
+              raise SystemExit("missing database timestamp timezone")
+          age = (datetime.now(timezone.utc) - stamp).total_seconds()
+          print("database_age_seconds", int(age))
+          if not 0 <= age <= 48 * 3600:
+              raise SystemExit("outside provisional research freshness window")
+          PY
+          # Ephemeral unrelated public key; no production signing material.
+          openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 2>/dev/null | openssl pkey -pubout -out wrong-key.pem
+          if loc --database "$PWD/snapshot.db" --public-key "$PWD/wrong-key.pem" verify > wrong-key.log 2>&1; then
+            echo "FAIL: wrong public key accepted"; exit 1
+          fi
+          echo "wrong_key_rejected"
+          cp snapshot.db tampered.db
+          /usr/bin/python3 - <<'PY'
+          from pathlib import Path
+          p = Path("tampered.db")
+          with p.open("r+b") as f:
+              f.seek(p.stat().st_size // 2)
+              pos = f.tell()
+              byte = f.read(1)
+              f.seek(pos)
+              f.write(bytes([byte[0] ^ 1]))
+          PY
+          if loc --database "$PWD/tampered.db" --public-key "$key" verify > tampered.log 2>&1; then
+            echo "FAIL: modified database accepted"; exit 1
+          fi
+          echo "tampered_database_rejected"
+          loc --database "$PWD/snapshot.db" --public-key "$key" verify
+          rm -f wrong-key.pem tampered.db wrong-key.log tampered.log
+          echo "RESEARCH ONLY: no source admission; independent key provenance and complete coverage qualification still required."
