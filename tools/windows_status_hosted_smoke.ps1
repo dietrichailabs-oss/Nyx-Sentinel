@@ -298,12 +298,47 @@ try {
                 & $provision -RemoveStopped -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $otherDigest -ClientSid $sid -Approval 'REMOVE STOPPED STATUS ONLY'
             } catch { $refused = $_.Exception.Message -eq 'Exact stopped status service required for removal' }
             if (-not $refused -or -not (FixtureService) -or (Inventory $stage) -ne $provisioned) { throw 'Wrong removal identity negative refused' }
+            $refused = $false
+            try {
+                & $provision -RemoveOrphaned -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE ORPHANED STATUS PAYLOAD ONLY'
+            } catch { $refused = $_.Exception.Message -eq 'Orphan recovery requires absent service and process' }
+            if (-not $refused -or -not (FixtureService) -or (Inventory $stage) -ne $provisioned) { throw 'Orphan recovery registered service negative failed' }
             & $provision -RemoveStopped -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE STOPPED STATUS ONLY'
             if ((FixtureService) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Production removal unconfirmed' }
             $serviceRegistered = $false
             $stageCreated = $false
             $serverCategory = 'PASS'
             Write-Output 'Explicit production removal: wrong identity refused without mutation; exact stopped service and payload deletion PASS'
+            # New recovery fixture: leave protected payload after deleting the
+            # inactive service, without starting it.
+            $phase = 'orphan_recovery'
+            & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
+            $stageCreated = $true
+            $serviceRegistered = $true
+            $cfg = FixtureService
+            if (-not $cfg -or $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0 -or (Inventory $stage) -ne $provisioned) { throw 'Orphan fixture identity refused' }
+            & sc.exe delete $name | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw 'Orphan fixture deletion refused' }
+            $end = [DateTime]::UtcNow.AddSeconds(10)
+            while ((FixtureService) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) {
+                if ([DateTime]::UtcNow -ge $end) { throw 'Orphan fixture deletion unconfirmed' }
+                Start-Sleep -Milliseconds 100
+            }
+            $serviceRegistered = $false
+            $wrongPlan = "$Scratch-orphan-wrong-plan.json"
+            if (Test-Path -LiteralPath $wrongPlan) { throw 'Orphan plan fixture collision' }
+            try {
+                [IO.File]::WriteAllBytes($wrongPlan,[byte[]]@(123,125))
+                $refused = $false
+                try {
+                    & $provision -RemoveOrphaned -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $wrongPlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE ORPHANED STATUS PAYLOAD ONLY'
+                } catch { $refused = $_.Exception.Message -eq 'Exact approved plan required for orphan recovery' }
+                if (-not $refused -or (Inventory $stage) -ne $provisioned) { throw 'Orphan recovery changed plan negative failed' }
+            } finally { Remove-Item -LiteralPath $wrongPlan -Force }
+            & $provision -RemoveOrphaned -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE ORPHANED STATUS PAYLOAD ONLY'
+            if ((FixtureService) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Orphan recovery cleanup unconfirmed' }
+            $stageCreated = $false
+            Write-Output 'Orphan recovery: existing service and changed plan refused; exact inactive orphan payload removed PASS'
         } finally { Remove-Item -LiteralPath $removePlan -Force }
     }
     $passed = $true
@@ -342,5 +377,5 @@ try {
         Write-Output "Hosted status fixture diagnostic: phase=$phase; exception_type=$serverCategory"
     }
 }
-[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;service_identity=$bundleName;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $provisioned);approved_plan_custody='PASS';unauthorized_plan_acl_refusal='PASS';wrong_approved_digest_refusal='PASS';server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=3;idle_beyond_30_seconds='PASS';manual_recovery='PASS';idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
+[ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;service_identity=$bundleName;fixture_sha256=$hash;fixture_payload=(ConvertFrom-Json $provisioned);approved_plan_custody='PASS';unauthorized_plan_acl_refusal='PASS';wrong_approved_digest_refusal='PASS';server='SYSTEM synthetic status only';client='restricted private desktop';authenticated_sessions=3;idle_beyond_30_seconds='PASS';manual_recovery='PASS';idle_cooperative_stop='PASS';scm_registration='PASS';scm_stop='PASS';service_cleanup='PASS';payload_cleanup='PASS';orphan_recovery=$(if ($ProductionIdentity) {'PASS'} else {'NOT RUN'});firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $Evidence
 Write-Output "Hosted SCM SYSTEM status-only ${bundleName}: protected approved plan, unauthorized ACL and wrong approved digest refusal, idle beyond 30 seconds, three restricted GUI exchanges including manual recovery, SCM idle stop and service deletion PASS; payload removed; firewall NOT RUN"

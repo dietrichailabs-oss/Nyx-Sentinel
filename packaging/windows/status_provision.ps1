@@ -10,10 +10,12 @@ param(
     [Parameter(Mandatory)][string]$ApprovedDigest,
     [Parameter(Mandatory)][string]$ClientSid,
     [Parameter(Mandatory)][string]$Approval,
-    [switch]$RemoveStopped
+    [switch]$RemoveStopped,
+    [switch]$RemoveOrphaned
 )
 $ErrorActionPreference = 'Stop'
-$requiredApproval = if ($RemoveStopped) { 'REMOVE STOPPED STATUS ONLY' } else { 'PROVISION INACTIVE STATUS ONLY' }
+if ($RemoveStopped -and $RemoveOrphaned) { throw 'Conflicting status removal modes' }
+$requiredApproval = if ($RemoveOrphaned) { 'REMOVE ORPHANED STATUS PAYLOAD ONLY' } elseif ($RemoveStopped) { 'REMOVE STOPPED STATUS ONLY' } else { 'PROVISION INACTIVE STATUS ONLY' }
 if (-not $IsWindows -or $Approval -cne $requiredApproval -or
     $ReceiptSha256 -cnotmatch '^[a-f0-9]{64}$' -or $ApprovedDigest -cnotmatch '^[a-f0-9]{64}$' -or
     $SourceCommit -cnotmatch '^[a-f0-9]{40}$' -or $ClientSid -cnotmatch '^S-1-(5-21|12-1)(-[0-9]{1,10}){4}$') {
@@ -101,7 +103,7 @@ function Confirm-StatusInventory($actual,$expected) {
 }
 # Check all supplied inputs before creating a directory or SCM entry.
 $null = Assert-PlainPath $parent
-if (-not $RemoveStopped -and ((Test-Path -LiteralPath $stage) -or (Get-StatusService) -or
+if (-not $RemoveStopped -and -not $RemoveOrphaned -and ((Test-Path -LiteralPath $stage) -or (Get-StatusService) -or
     (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name"))) { throw 'Existing status installation refused' }
 $source = Assert-PlainPath $ServiceBundle
 if (-not $source.PSIsContainer -or $source.Name -cne 'NyxSentinelStatus') { throw 'Exact status bundle required' }
@@ -133,6 +135,34 @@ foreach ($key in $requiredAdmin) {
 $planBytes = Read-BoundedFile $PlanFile (32MB)
 $inventory = Get-StatusInventory $source.FullName
 Confirm-StatusInventory $inventory $receipt.files
+if ($RemoveOrphaned) {
+    # Recover only a fully intact, independently pinned orphan left after SCM
+    # deletion. No SCM writes, service/process start or stop, or arbitrary path.
+    # Serialize trusted administrator maintenance.
+    function Assert-OrphanedStatusAbsent {
+        if ((Get-StatusService) -or
+            (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name") -or
+            (Get-CimInstance Win32_Process -Filter "Name='NyxSentinelStatus.exe'")) {
+            throw 'Orphan recovery requires absent service and process'
+        }
+    }
+    Assert-OrphanedStatusAbsent
+    $base = Assert-PlainPath $stage
+    Confirm-StatusItem $base
+    $installed = Get-StatusInventory $stage
+    $planHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($planBytes)).ToLowerInvariant()
+    if (-not $installed.ContainsKey('approved-plan.json') -or $installed['approved-plan.json'] -cne $planHash) {
+        throw 'Exact approved plan required for orphan recovery'
+    }
+    $null = $installed.Remove('approved-plan.json')
+    Confirm-StatusInventory $installed $receipt.files
+    foreach ($item in (Get-ChildItem -LiteralPath $stage -Force -Recurse)) { Confirm-StatusItem $item }
+    Assert-OrphanedStatusAbsent
+    Remove-Item -LiteralPath $stage -Recurse -Force
+    if (Test-Path -LiteralPath $stage) { throw 'Orphan payload removal unconfirmed' }
+    Write-Output 'REMOVED ORPHANED STATUS PAYLOAD ONLY; firewall NOT RUN'
+    return
+}
 if ($RemoveStopped) {
     # Explicit removal of only the exact, stopped, independently pinned installation.
     # No automatic stop, recovery, firewall operation or arbitrary path deletion.

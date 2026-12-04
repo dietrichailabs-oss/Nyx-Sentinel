@@ -79,6 +79,18 @@ removal. This is an additional consistency check, not a substitute for
 authenticating the script from the independently pinned receipt before running it. No distribution or end-user execution approval
 is implied; dependencies/notices, signing and physical acceptance remain held.
 
+If an authorized stopped-service removal deleted the SCM entry but left the
+complete protected payload, a separately approved `-RemoveOrphaned` recovery
+mode uses the same pinned build receipt, source, administrator inventory and
+original approved plan bytes. Its distinct approval is `REMOVE ORPHANED STATUS
+PAYLOAD ONLY`. It refuses any existing SCM/registry entry or status process,
+changed plan, changed inventory, or unprotected/reparse object. This mode does
+not launch a helper, validate a new policy, register/delete a service, or touch
+firewall settings. The independently supplied approved plan and receipt must be
+retained from the original installation. Serialize administrator maintenance;
+partial or mixed payloads remain held for individual review. This is a held
+engineering procedure, not authorization to run it on a physical machine.
+
 ## Native acceptance (NOT RUN in M0.14)
 
 On a disposable authorized Windows test machine (not an ambient production

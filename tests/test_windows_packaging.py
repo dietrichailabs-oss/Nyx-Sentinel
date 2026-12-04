@@ -429,6 +429,22 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn('Wrong removal identity negative refused', smoke)
         self.assertIn('Production removal unconfirmed', smoke)
 
+    def test_orphan_recovery_is_separate_and_exact(self):
+        script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
+        smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
+        orphan = script.split('if ($RemoveOrphaned) {\n', 1)[1].split('if ($RemoveStopped) {\n', 1)[0]
+        self.assertIn('Conflicting status removal modes', script)
+        self.assertIn('REMOVE ORPHANED STATUS PAYLOAD ONLY', script)
+        self.assertIn('Orphan recovery requires absent service and process', orphan)
+        self.assertIn('Exact approved plan required for orphan recovery', orphan)
+        self.assertIn('Confirm-StatusInventory $installed $receipt.files', orphan)
+        self.assertLess(orphan.rindex('Assert-OrphanedStatusAbsent'), orphan.index('Remove-Item -LiteralPath $stage'))
+        for forbidden in ('sc.exe', 'New-Service', 'Start-Process', 'Stop-Process'):
+            self.assertNotIn(forbidden, orphan)
+        self.assertIn('Orphan recovery registered service negative failed', smoke)
+        self.assertIn('Orphan recovery changed plan negative failed', smoke)
+        self.assertIn('exact inactive orphan payload removed PASS', smoke)
+
     def test_status_configuration_requires_explicit_digest_and_local_identity(self):
         from nyx_sentinel import windows_status
         from unittest.mock import Mock
