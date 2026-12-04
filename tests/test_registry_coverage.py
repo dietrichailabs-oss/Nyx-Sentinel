@@ -95,3 +95,31 @@ class RegistryCoverageTests(unittest.TestCase):
         for family, partition in report["disjoint_provider_union_partition"].items():
             self.assertEqual(sum(int(v["addresses"]) for v in partition.values()),
                              int(report["raw_union_addresses"][family]))
+
+
+    def test_same_bytes_registry_match_does_not_override_strict_refusal(self):
+        from hashlib import sha256
+        from tools.assess_registry_coverage import assess_country
+        raw = json.dumps({"countryCode": "US", "prefixes": {
+            "ipv4": ["8.0.0.0/7"], "ipv6": []}}).encode()
+        net = ip_network("8.0.0.0/7")
+        rows = (Allocation(4, int(net.network_address),
+                           int(net.broadcast_address), "US", "allocated"),)
+        snapshots = tuple(Snapshot(name, date(2026, 12, 1), "0" * 64,
+                                   rows if name == "arin" else ())
+                          for name in sorted(REGISTRIES))
+        report = assess_country(raw, "US", snapshots)
+        self.assertEqual(report["status"], "CORROBORATED_BROAD_ONLY")
+        self.assertEqual(report["source_sha256"], sha256(raw).hexdigest())
+        self.assertEqual(report["source_bytes"], len(raw))
+        self.assertEqual(report["strict_country_admission"]["status"], "REFUSED")
+
+    def test_strict_parse_does_not_override_missing_registry_evidence(self):
+        from hashlib import sha256
+        from tools.assess_registry_coverage import assess_country
+        raw = json.dumps({"countryCode": "US", "prefixes": {
+            "ipv4": ["8.8.8.0/24"], "ipv6": []}}).encode()
+        report = assess_country(raw, "US", ())
+        self.assertEqual(report["status"], "NOT_CORROBORATED")
+        self.assertEqual(report["source_sha256"], sha256(raw).hexdigest())
+        self.assertEqual(report["strict_country_admission"]["status"], "PASS_STRICT_PARSE_ONLY")
