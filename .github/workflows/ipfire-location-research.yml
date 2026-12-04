@@ -124,3 +124,115 @@ jobs:
           loc --database "$PWD/snapshot.db" --public-key "$key" verify
           rm -f wrong-key.pem tampered.db wrong-key.log tampered.log
           echo "RESEARCH ONLY: no source admission; independent key provenance and complete coverage qualification still required."
+      - name: Measure exact cross-provider address-space agreement (research only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ipfire-research"
+          /usr/bin/python3 - <<'PY'
+          import hashlib, ipaddress as ip, itertools, json, pathlib, resource
+          from urllib.request import build_opener, HTTPRedirectHandler, Request
+
+          PIN = "94c8dec49a3bab8d6cd0b60e20317c2a43b60476"
+          LIMIT = 32 * 1024 * 1024
+          CODES = ("CN", "RU", "US")
+          class NoRedirect(HTTPRedirectHandler):
+              def redirect_request(self, *args, **kwargs):
+                  raise ValueError("unexpected source redirect")
+
+          def unique_pairs(pairs):
+              result = {}
+              for key, value in pairs:
+                  if key in result:
+                      raise ValueError("duplicate key")
+                  result[key] = value
+              return result
+
+          def intervals(values, version):
+              if not isinstance(values, list) or not 0 < len(values) <= 500000:
+                  raise ValueError("invalid input count")
+              nets = []
+              for item in values:
+                  if not isinstance(item, str) or len(item) > 65:
+                      raise ValueError("invalid CIDR text")
+                  n = ip.ip_network(item, strict=True)
+                  if n.version != version:
+                      raise ValueError("wrong address family")
+                  nets.append(n)
+              return [(int(n.network_address), int(n.broadcast_address))
+                      for n in ip.collapse_addresses(nets)]
+
+          def size(a):
+              return sum(hi - lo + 1 for lo, hi in a)
+
+          def intersection(a, b):
+              i = j = total = 0
+              while i < len(a) and j < len(b):
+                  al, ah = a[i]
+                  bl, bh = b[j]
+                  total += max(0, min(ah, bh) - max(al, bl) + 1)
+                  if ah <= bh:
+                      i += 1
+                  else:
+                      j += 1
+              return total
+
+          # Deterministic disjoint, touching, nested, and multi-interval checks.
+          assert intersection([(0, 3), (6, 9)], [(2, 7)]) == 4
+          assert intersection([(0, 3)], [(4, 8)]) == 0
+          assert intersection([(0, 10)], [(1, 2), (4, 6)]) == 5
+          assert intersection([(0, 4)], [(4, 9)]) == 1
+          assert intersection([], [(0, 4)]) == 0
+
+          sets = {"ipverse": {}, "ipfire": {}}
+          sources = {}
+          report = {}
+          for cc in CODES:
+              lower = cc.lower()
+              url = f"https://raw.githubusercontent.com/ipverse/geo-ip-blocks/{PIN}/country/{lower}/{lower}.json"
+              with build_opener(NoRedirect()).open(Request(url, headers={
+                  "Accept-Encoding": "identity", "User-Agent": "SentinelReadOnlyResearch/1"
+              }), timeout=30) as response:
+                  if response.status != 200:
+                      raise ValueError("source HTTP status")
+                  raw = response.read(LIMIT + 1)
+              if not 0 < len(raw) <= LIMIT:
+                  raise ValueError("source size out of bounds")
+              data = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_pairs)
+              if data.get("countryCode") != cc:
+                  raise ValueError("country identity mismatch")
+              sources[cc] = {"url": url, "sha256": hashlib.sha256(raw).hexdigest(),
+                             "bytes": len(raw)}
+              report[cc] = {}
+              for version in (4, 6):
+                  key = f"ipv{version}"
+                  a = intervals(data["prefixes"][key], version)
+                  export = pathlib.Path(f"{cc}-{key}.txt")
+                  if not 0 < export.stat().st_size <= LIMIT:
+                      raise ValueError("export size out of bounds")
+                  b = intervals([line.strip() for line in export.read_text().splitlines()
+                                 if line.strip()], version)
+                  sets["ipverse"][cc, version] = a
+                  sets["ipfire"][cc, version] = b
+                  common = intersection(a, b)
+                  aa, bb = size(a), size(b)
+                  if not 0 <= common <= min(aa, bb):
+                      raise ValueError("intersection accounting error")
+                  report[cc][str(version)] = {
+                      "ipverse_addresses": str(aa), "ipfire_addresses": str(bb),
+                      "intersection": str(common), "ipverse_only": str(aa-common),
+                      "ipfire_only": str(bb-common),
+                      "union": str(aa+bb-common),
+                      "ipverse_retained_basis_points_floor": common*10000//aa,
+                      "ipfire_shared_basis_points_floor": common*10000//bb}
+          conflicts = {}
+          for provider, entries in sets.items():
+              conflicts[provider] = {
+                  f"{a}-{b}-ipv{version}": str(intersection(entries[a, version], entries[b, version]))
+                  for a, b in itertools.combinations(CODES, 2) for version in (4, 6)}
+          print(json.dumps({"scope": "raw provider union agreement only; no geographic or native qualification",
+                            "ipverse_commit": PIN, "ipverse_sources": sources,
+                            "ipfire_database_sha256": hashlib.sha256(pathlib.Path("snapshot.db").read_bytes()).hexdigest(),
+                            "agreement": report, "within_provider_pairwise_overlaps": conflicts,
+                            "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}, sort_keys=True))
+          PY
