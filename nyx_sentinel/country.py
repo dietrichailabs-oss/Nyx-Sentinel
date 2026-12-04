@@ -292,6 +292,8 @@ class CountryStore:
             data = json.loads(path.read_text(encoding="utf-8"))
             if not isinstance(data, dict) or data.get("schema") != SCHEMA_VERSION:
                 raise ValueError("wrong schema")
+            if data.get("active") is not False or data.get("mode") != "monitor_only":
+                raise ValueError("staged selection must be inactive monitor-only")
             codes = data["countries"]
             if not isinstance(codes, list) or len(codes) > 249:
                 raise ValueError("invalid staged list")
@@ -301,6 +303,10 @@ class CountryStore:
             return distinct
         except (OSError, ValueError, KeyError, TypeError) as exc:
             raise CountryError(f"staged policy is invalid: {exc}") from exc
+
+    def load_indexes(self, codes) -> dict[str, RangeIndex]:
+        """Build a complete lookup-only snapshot; never publish partial results."""
+        return {code: self.get(code).index() for code in sorted(codes)}
 
     def set_staged(self, codes: list[str] | tuple[str, ...]) -> tuple[str, ...]:
         distinct = tuple(sorted({check_code(c) for c in codes}))

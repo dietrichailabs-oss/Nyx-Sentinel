@@ -87,6 +87,7 @@ class Dashboard:
             self._load_staged_indexes()
         except CountryError as exc:
             self.staged = set()
+            self.country_indexes.clear()
             self.download_message = f"Staged cache requires inspection: {exc}"
         self.search_var = tk.StringVar(value="")
         self.stat_connections = tk.StringVar(value="—")
@@ -440,8 +441,7 @@ class Dashboard:
         self.queue_id = self.root.after(250, self._queue_check)
 
     def _load_staged_indexes(self):
-        for code in sorted(self.staged):
-            self.country_indexes[code] = self.country_store.get(code).index()
+        self.country_indexes = self.country_store.load_indexes(self.staged)
 
     def _stage_country(self):
         code = self.current_country
@@ -465,7 +465,13 @@ class Dashboard:
             return
         pos = box.curselection()[0]
         code = sorted(self.staged)[pos]
-        self.staged = set(self.country_store.set_staged(tuple(self.staged - {code})))
+        try:
+            self.staged = set(self.country_store.set_staged(tuple(self.staged - {code})))
+        except CountryError as exc:
+            self.download_message = f"Staged selection unchanged: {exc}"
+            self._refresh_country_preview()
+            messagebox.showerror("Country removal rejected", str(exc), parent=self.root)
+            return
         self.country_indexes.pop(code, None)
         self.download_message = f"Removed staged policy for {COUNTRIES[code]}; firewall unchanged."
         self._refresh_staged_list()

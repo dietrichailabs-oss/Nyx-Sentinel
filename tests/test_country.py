@@ -101,6 +101,39 @@ class CountryTests(unittest.TestCase):
             store.set_staged([])
             self.assertEqual(store.staged(), ())
 
+    def test_staged_selection_rejects_non_monitor_only_metadata(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            store.put("US", example())
+            store.set_staged(["US"])
+            path = Path(directory) / "staged.json"
+            original = json.loads(path.read_text())
+            for change in ({"active": True}, {"active": 0}, {"mode": "enforce"}, {"mode": None}):
+                with self.subTest(change=change):
+                    path.write_text(json.dumps({**original, **change}))
+                    with self.assertRaises(CountryError):
+                        store.staged()
+                    with self.assertRaises(CountryError):
+                        store.compile_staged(essential=("1.1.1.1/32",),
+                                             directions=("out",), lease_seconds=30)
+
+    def test_staged_lookup_snapshot_is_all_or_nothing(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            store.put("CA", example(code="CA", v4=["9.9.9.0/24"]))
+            store.put("US", example())
+            store.set_staged(["CA", "US"])
+            indexes = store.load_indexes(store.staged())
+            self.assertEqual(set(indexes), {"CA", "US"})
+            self.assertTrue(indexes["CA"].lookup("9.9.9.9"))
+            (Path(directory) / "us.json").unlink()
+            # CA sorts first; a later broken cache must not publish a partial snapshot.
+            previous = {}
+            with self.assertRaises(CountryError):
+                previous = store.load_indexes(store.staged())
+            self.assertEqual(previous, {})
+            self.assertEqual(store.staged(), ("CA", "US"))
+
     def test_country_prefix_deduplication(self):
         feed = parse_country(example(v4=["8.8.8.0/25", "8.8.8.128/25", "8.8.8.0/24"]), "US")
         self.assertEqual(feed.ipv4, ("8.8.8.0/24",))
