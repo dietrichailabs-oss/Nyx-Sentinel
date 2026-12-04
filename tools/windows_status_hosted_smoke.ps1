@@ -303,6 +303,19 @@ try {
                 & $provision -RemoveOrphaned -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE ORPHANED STATUS PAYLOAD ONLY'
             } catch { $refused = $_.Exception.Message -eq 'Orphan recovery requires absent service and process' }
             if (-not $refused -or -not (FixtureService) -or (Inventory $stage) -ne $provisioned) { throw 'Orphan recovery registered service negative failed' }
+            # A file-only inventory cannot authorize deletion of an extra empty directory.
+            $extra = Join-Path $stage 'unexpected-empty-fixture'
+            if (Test-Path -LiteralPath $extra) { throw 'Empty directory fixture collision' }
+            New-Item -ItemType Directory -Path $extra | Out-Null
+            try {
+                Lock-FixtureItem (Get-Item -LiteralPath $extra)
+                $refused = $false
+                try {
+                    & $provision -RemoveStopped -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE STOPPED STATUS ONLY'
+                } catch { $refused = $_.Exception.Message -eq 'Unexpected empty status directory' }
+                if (-not $refused -or -not (FixtureService) -or -not (Test-Path -LiteralPath $extra -PathType Container) -or (Inventory $stage) -ne $provisioned) { throw 'RemoveStopped extra directory negative failed' }
+                Write-Output 'RemoveStopped extra directory refused without mutation PASS'
+            } finally { if (Test-Path -LiteralPath $extra -PathType Container) { Remove-Item -LiteralPath $extra } }
             & $provision -RemoveStopped -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE STOPPED STATUS ONLY'
             if ((FixtureService) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Production removal unconfirmed' }
             $serviceRegistered = $false
@@ -335,6 +348,19 @@ try {
                 } catch { $refused = $_.Exception.Message -eq 'Exact approved plan required for orphan recovery' }
                 if (-not $refused -or (Inventory $stage) -ne $provisioned) { throw 'Orphan recovery changed plan negative failed' }
             } finally { Remove-Item -LiteralPath $wrongPlan -Force }
+            # A file-only inventory cannot authorize deletion of an extra empty directory.
+            $extra = Join-Path $stage 'unexpected-empty-fixture'
+            if (Test-Path -LiteralPath $extra) { throw 'Empty directory fixture collision' }
+            New-Item -ItemType Directory -Path $extra | Out-Null
+            try {
+                Lock-FixtureItem (Get-Item -LiteralPath $extra)
+                $refused = $false
+                try {
+                    & $provision -RemoveOrphaned -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE ORPHANED STATUS PAYLOAD ONLY'
+                } catch { $refused = $_.Exception.Message -eq 'Unexpected empty status directory' }
+                if (-not $refused -or (FixtureService) -or -not (Test-Path -LiteralPath $extra -PathType Container) -or (Inventory $stage) -ne $provisioned) { throw 'RemoveOrphaned extra directory negative failed' }
+                Write-Output 'RemoveOrphaned extra directory refused without mutation PASS'
+            } finally { if (Test-Path -LiteralPath $extra -PathType Container) { Remove-Item -LiteralPath $extra } }
             & $provision -RemoveOrphaned -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $removePlan -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE ORPHANED STATUS PAYLOAD ONLY'
             if ((FixtureService) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Orphan recovery cleanup unconfirmed' }
             $stageCreated = $false
