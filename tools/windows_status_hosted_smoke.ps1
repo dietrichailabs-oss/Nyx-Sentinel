@@ -170,6 +170,49 @@ try {
             if (-not $refused -or (Test-Path -LiteralPath $stage) -or (FixtureService) -or
                 (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Wrong plan preflight rollback unconfirmed' }
             Write-Output 'Production provisioning: wrong semantic plan digest refused before SCM registration; protected staging rolled back PASS'
+            # Inject only an incorrect post-registration identity read in a child
+            # scope. The actual SCM entry remains exact and inactive. No service
+            # configuration, network or firewall change is made by this injection.
+            $refused = $false
+            try {
+                & {
+                    function Get-CimInstance {
+                        param([string]$ClassName,[string]$Filter)
+                        $actual = CimCmdlets\Get-CimInstance -ClassName $ClassName -Filter $Filter
+                        if ($ClassName -eq 'Win32_Service' -and $Filter -ceq "Name='NyxSentinelStatus'" -and $actual) {
+                            $view = $actual | Select-Object StartName,StartMode,ServiceType,PathName,State,ProcessId
+                            $view.PathName = 'synthetic identity read mismatch'
+                            return $view
+                        }
+                        return $actual
+                    }
+                    & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
+                }
+            } catch { $refused = $_.Exception.Message -eq 'Provisioning post-registration failure; service and payload retained for administrator inspection' }
+            $cfg = FixtureService
+            $serviceRegistered = [bool]$cfg
+            $stageCreated = Test-Path -LiteralPath $stage
+            $expectedExe = Join-Path $stage 'NyxSentinelStatus.exe'
+            $expectedPath = '"' + $expectedExe + '" --scm ' + $name + ' ' + $sid + ' ' + $digest
+            if (-not $refused -or -not $stageCreated -or -not $cfg -or $cfg.PathName -cne $expectedPath -or
+                $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0 -or $cfg.StartMode -ne 'Manual' -or
+                $cfg.StartName -ne 'LocalSystem' -or $cfg.ServiceType -ne 'Own Process') {
+                throw 'Post-registration identity read mismatch retention failed'
+            }
+            $retained = (Inventory $stage) | ConvertFrom-Json -AsHashtable
+            if ($retained.Count -ne ($receipt.files.Count + 1) -or
+                $retained['approved-plan.json'] -cne (Get-FileHash -LiteralPath $planFile -Algorithm SHA256).Hash) {
+                throw 'Post-registration retained plan mismatch'
+            }
+            foreach ($key in $receipt.files.Keys) {
+                if ($retained[$key.Replace('/','\')].ToLowerInvariant() -cne $receipt.files[$key]) { throw 'Post-registration retained inventory mismatch' }
+            }
+            Write-Output 'Post-registration identity read mismatch retained actual stopped service and payload PASS'
+            & $provision -RemoveStopped -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $digest -ClientSid $sid -Approval 'REMOVE STOPPED STATUS ONLY'
+            if ((FixtureService) -or (Test-Path -LiteralPath $stage) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) { throw 'Post-registration explicit removal unconfirmed' }
+            $serviceRegistered = $false
+            $stageCreated = $false
+            Write-Output 'Explicit removal after injected read mismatch PASS'
             & $provision -ServiceBundle $source -BuildReceipt $ExpectedInventory -ReceiptSha256 $receiptHash -SourceCommit $env:GITHUB_SHA -PlanFile $planFile -ApprovedDigest $digest -ClientSid $sid -Approval 'PROVISION INACTIVE STATUS ONLY'
             $stageCreated = $true
             $serviceRegistered = $true

@@ -263,15 +263,10 @@ try {
     Write-Output 'PROVISIONED INACTIVE STATUS ONLY; explicit service start required; firewall NOT RUN'
 } catch {
     if ($registered) {
-        $cfg = Get-StatusService
-        if (-not $cfg -or $cfg.State -ne 'Stopped' -or $cfg.ProcessId -ne 0) { throw 'Provisioning rollback requires administrator inspection' }
-        & sc.exe delete $name | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw 'Provisioning service rollback refused' }
-        $end = [DateTime]::UtcNow.AddSeconds(10)
-        while ((Get-StatusService) -or (Test-Path -LiteralPath "HKLM:\SYSTEM\CurrentControlSet\Services\$name")) {
-            if ([DateTime]::UtcNow -ge $end) { throw 'Provisioning service rollback unconfirmed' }
-            Start-Sleep -Milliseconds 100
-        }
+        # A failed post-registration identity check cannot authorize deleting
+        # an SCM object merely because it has the expected name and is stopped.
+        # Preserve both objects for independent inspection and explicit removal.
+        throw 'Provisioning post-registration failure; service and payload retained for administrator inspection'
     }
     if ($created) {
         # A failed New-Service call or failed preflight termination can leave

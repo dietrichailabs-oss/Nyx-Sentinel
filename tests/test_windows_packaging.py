@@ -459,6 +459,18 @@ class WindowsStagingTests(unittest.TestCase):
         self.assertIn('RemoveStopped live image refused without mutation PASS', smoke)
         self.assertIn('Provision live image refused without mutation PASS', smoke)
 
+    def test_post_registration_failure_requires_explicit_review_not_scm_deletion(self):
+        script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
+        smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()
+        rollback = script.rsplit('} catch {', 1)[1]
+        registered = rollback.split('if ($created) {', 1)[0]
+        self.assertIn('if ($registered)', registered)
+        self.assertIn("throw 'Provisioning post-registration failure; service and payload retained for administrator inspection'", registered)
+        self.assertNotIn('sc.exe delete', rollback)
+        self.assertNotIn('Remove-Item', registered)
+        self.assertIn('Post-registration identity read mismatch retained actual stopped service and payload PASS', smoke)
+        self.assertIn('Explicit removal after injected read mismatch PASS', smoke)
+
     def test_removal_refuses_unexpected_empty_directories(self):
         script = (ROOT / 'packaging/windows/status_provision.ps1').read_text()
         smoke = (ROOT / 'tools/windows_status_hosted_smoke.ps1').read_text()

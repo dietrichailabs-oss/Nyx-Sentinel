@@ -95,6 +95,11 @@ removal also refuse an existing process named NyxSentinelStatus.exe (even
 outside the installation); a stopped SCM entry alone is not proof of process
 absence. If rollback cannot prove the SCM identity and process are absent,
 retain the payload for individual administrator review rather than delete it.
+Any failure after successful SCM registration retains both the service and
+payload; provisioning does not automatically delete a potentially ambiguous
+SCM entry. An administrator must inspect the real service configuration and
+the pinned inventory, then separately authorize exact stopped-service removal
+if every removal prerequisite is satisfied.
 No process is stopped by these guards. This is a held
 engineering procedure, not authorization to run it on a physical machine.
 
