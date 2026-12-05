@@ -236,3 +236,77 @@ jobs:
                             "agreement": report, "within_provider_pairwise_overlaps": conflicts,
                             "peak_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss}, sort_keys=True))
           PY
+
+      - name: Diagnose overlapping country exports against global flattened database (research only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ipfire-research"
+          export PYTHONPATH="$PWD/root/usr/lib/python3/dist-packages"
+          export LD_LIBRARY_PATH="$PWD/root/usr/lib/x86_64-linux-gnu"
+          /usr/bin/python3 - <<'PY'
+          import ipaddress as ip, itertools, json, pathlib, resource
+          import location
+          codes = ("CN", "RU", "US")
+          db = location.Database(str(pathlib.Path("snapshot.db").resolve()))
+          with open("root/var/lib/location/signing-key.pem", "rb") as key:
+              if not db.verify(key):
+                  raise SystemExit("signature verification failed")
+          flat = {(cc, v): [] for cc in codes for v in (4, 6)}
+          total = 0
+          # Flatten globally before filtering countries.
+          for entry in db.networks_flattened:
+              total += 1
+              if total > 5000000:
+                  raise SystemExit("flattened record count exceeds research bound")
+              if entry.country_code not in codes:
+                  continue
+              n = ip.ip_network(str(entry), strict=True)
+              bucket = flat[entry.country_code, n.version]
+              if len(bucket) >= 500000:
+                  raise SystemExit("country record count exceeds research bound")
+              bucket.append(n)
+          def intervals(nets):
+              return [(int(n.network_address), int(n.broadcast_address))
+                      for n in ip.collapse_addresses(nets)]
+          def size(a):
+              return sum(hi-lo+1 for lo,hi in a)
+          def overlap(a,b):
+              i=j=t=0
+              while i<len(a) and j<len(b):
+                  al,ah=a[i]; bl,bh=b[j]
+                  t+=max(0,min(ah,bh)-max(al,bl)+1)
+                  if ah<=bh: i+=1
+                  else: j+=1
+              return t
+          assert overlap([(0,3),(6,9)],[(2,7)])==4
+          report={}; sets={}
+          for (cc,v), nets in flat.items():
+              if not nets:
+                  raise SystemExit("empty flattened country")
+              a=intervals(nets)
+              raw=[ip.ip_network(x,strict=True) for x in pathlib.Path(f"{cc}-ipv{v}.txt").read_text().splitlines() if x.strip()]
+              b=intervals(raw)
+              sets[cc,v]=a
+              common=overlap(a,b)
+              stride=max(1,len(a)//128)
+              checked=mismatch=0
+              address_type=ip.IPv4Address if v==4 else ip.IPv6Address
+              for lo,hi in a[::stride]:
+                  for endpoint in (lo,hi):
+                      result=db.lookup(str(address_type(endpoint)))
+                      checked+=1
+                      mismatch+=int(result is None or result.country_code!=cc)
+              report[f"{cc}-ipv{v}"]={
+                  "global_flattened_records":len(nets), "canonical_prefixes":len(a),
+                  "flattened_addresses":str(size(a)), "raw_only":str(size(b)-common),
+                  "flattened_only":str(size(a)-common), "lookup_samples":checked,
+                  "lookup_mismatches":mismatch}
+          conflicts={f"{a}-{b}-ipv{v}":str(overlap(sets[a,v],sets[b,v]))
+                     for a,b in itertools.combinations(codes,2) for v in (4,6)}
+          print(json.dumps({"scope":"research only; no source admission", "global_flattened_records":total,
+                            "country_comparison":report,"flattened_pairwise_overlap":conflicts,
+                            "peak_rss_kib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss},sort_keys=True))
+          if any(int(v) for v in conflicts.values()) or any(r["lookup_mismatches"] for r in report.values()):
+              raise SystemExit("flattened export semantic qualification failed")
+          PY
