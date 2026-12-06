@@ -144,6 +144,69 @@ static int run_automatic(UINT32 local, UINT32 peer) {
     std::wcout << (active && after ? L"OUTBOUND_PILOT_PASS" : L"OUTBOUND_PILOT_INCONCLUSIVE") << std::endl;
     return active && after ? 0 : 4;
 }
+struct RangeEvent {
+    HANDLE value;
+    RangeEvent(const std::wstring& name, DWORD access) : value(OpenEventW(access, FALSE, name.c_str())) {
+        if (!value) check(GetLastError(), "open desktop range event");
+    }
+    ~RangeEvent() { CloseHandle(value); }
+    RangeEvent(const RangeEvent&) = delete;
+    RangeEvent& operator=(const RangeEvent&) = delete;
+};
+
+static int run_range(UINT32 local, UINT32 peer, const std::wstring& nonce) {
+    if (nonce.size() != 32 || nonce.find_first_not_of(L"0123456789abcdef") != std::wstring::npos)
+        throw std::runtime_error("invalid desktop range session");
+    const auto prefix = L"Local\\NyxSentinelRange-" + nonce;
+    RangeEvent off(prefix + L"-off", SYNCHRONIZE);
+    RangeEvent signal(prefix + L"-active", EVENT_MODIFY_STATE);
+    UINT8 bytes[] = {1};
+    FWP_BYTE_BLOB fake{1, bytes};
+    // Reject unsafe endpoint geometry before touching the network or firewall.
+    Rule validated(local, peer, &fake, GUID{}, GUID{}, true, true);
+    if (WaitForSingleObject(off.value, 0) == WAIT_OBJECT_0) return 5;
+    if (!phase("BASELINE", local, peer, Result::Echo)) return 3;
+    const bool observed = run_block(local, peer, true, [&] {
+        const auto deadline = GetTickCount64() + 20000;
+        HANDLE stop[] = {off.value, stop_event};
+        if (WaitForMultipleObjects(2, stop, FALSE, 0) != WAIT_TIMEOUT) return false;
+        if (!phase("DURING", local, peer, Result::ConnectDenied)) return false;
+        if (WaitForMultipleObjects(2, stop, FALSE, 0) != WAIT_TIMEOUT) return true;
+        if (!SetEvent(signal.value)) check(GetLastError(), "publish verified range state");
+        const auto now = GetTickCount64();
+        const auto wait = WaitForMultipleObjects(2, stop, FALSE,
+            now < deadline ? static_cast<DWORD>(deadline - now) : 0);
+        if (!ResetEvent(signal.value)) check(GetLastError(), "clear verified range state");
+        if (wait == WAIT_FAILED) check(GetLastError(), "wait for range off");
+        return wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0 || wait == WAIT_OBJECT_0 + 1;
+    }, true, off.value);
+    if (!phase("AFTER", local, peer, Result::Echo)) return 4;
+    if (observed) {
+        std::wcout << L"OUTBOUND_RANGE_PILOT_PASS" << std::endl;
+        return 0;
+    }
+    return WaitForSingleObject(off.value, 0) == WAIT_OBJECT_0 ? 5 : 4;
+}
+
+static void verify_range_shape(FWP_BYTE_BLOB* app) {
+    constexpr UINT32 local = 0x0a000009, peer = 0x0a000006;
+    Rule range(local, peer, app, new_key(), new_key(), true, true);
+    if (!range.verified(range.filter) || range.remote_range.addr != 0x0a000004 ||
+        range.remote_range.mask != PilotRangeMask ||
+        !IsEqualGUID(range.filter.layerKey, FWPM_LAYER_ALE_AUTH_CONNECT_V4) ||
+        range.conditions[3].conditionValue.uint16 != Port)
+        throw std::runtime_error("range filter scope mismatch");
+    auto altered = range.conditions;
+    auto readback = range.filter;
+    readback.filterCondition = altered.data();
+    FWP_V4_ADDR_AND_MASK bigger{0x0a000000, 0xfffffff0};
+    altered[2].conditionValue.v4AddrMask = &bigger;
+    if (range.verified(readback)) throw std::runtime_error("wider prefix accepted by scope check");
+    bool rejected = false;
+    try { Rule invalid(0x0a000005, peer, app, new_key(), new_key(), true, true); }
+    catch (const std::runtime_error&) { rejected = true; }
+    if (!rejected) throw std::runtime_error("range unexpectedly contains the local IP");
+}
 int wmain(int argc, wchar_t** argv) {
     try {
         Winsock init;
@@ -165,11 +228,20 @@ int wmain(int argc, wchar_t** argv) {
             std::wcout << L"SELF_TEST_PASS engine_not_opened firewall_unchanged" << std::endl;
             return 0;
         }
-        if (argc != 4) throw std::runtime_error("expected --peer LOCAL MAIN or --main LOCAL PEER");
+        if (argc == 2 && std::wstring(argv[1]) == L"--range-self-test") {
+            UINT8 bytes[] = {1, 2};
+            FWP_BYTE_BLOB fake{2, bytes};
+            verify_range_shape(&fake);
+            std::wcout << L"RANGE_SELF_TEST_PASS engine_not_opened firewall_unchanged" << std::endl;
+            return 0;
+        }
+        if (argc != 4 && argc != 5) throw std::runtime_error("invalid pilot arguments");
         const auto local = private_v4(argv[2]);
         const auto peer = private_v4(argv[3]);
         if (local == peer) throw std::runtime_error("local address and peer must differ");
         const std::wstring mode(argv[1]);
+        if (argc == 5 && mode == L"--range") return run_range(local, peer, argv[4]);
+        if (argc != 4) throw std::runtime_error("invalid pilot arguments");
         if (mode == L"--peer") { serve(local, peer); return 0; }
         if (mode == L"--main") return run_automatic(local, peer);
         throw std::runtime_error("unknown mode");

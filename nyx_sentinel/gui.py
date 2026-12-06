@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections import deque
 from pathlib import Path
 from queue import Empty, SimpleQueue
-from threading import Thread
+from threading import Event, Thread
 from importlib.resources import files
 import sys
 import tkinter as tk
@@ -84,10 +84,13 @@ class Dashboard:
         self.pilot_running = False
         self.pilot_uncertain = False
         self.pilot_button = None
+        self.pilot_off_button = None
+        self.pilot_entries = []
+        self.pilot_off = Event()
         self.pilot_queue = SimpleQueue()
         self.pilot_local = tk.StringVar(value=outbound_pilot.DEFAULT_MAIN)
         self.pilot_peer = tk.StringVar(value=outbound_pilot.DEFAULT_PEER)
-        self.pilot_status = tk.StringVar(value="Not run. Country rules remain inactive.")
+        self.pilot_status = tk.StringVar(value="OFF. Country rules remain inactive.")
         self.country_queue: SimpleQueue = SimpleQueue()
         self.review_endpoint = review_endpoint
         self.review_queue: SimpleQueue = SimpleQueue()
@@ -536,14 +539,16 @@ class Dashboard:
         except Empty:
             pass
         try:
-            result = self.pilot_queue.get_nowait()
+            while True:
+                text, done, uncertain = self.pilot_queue.get_nowait()
+                if done:
+                    self.pilot_running = False
+                    self.pilot_uncertain = uncertain
+                if done or not self.pilot_off.is_set():
+                    self.pilot_status.set(text)
+                self._sync_pilot_button()
         except Empty:
             pass
-        else:
-            self.pilot_running = False
-            text, self.pilot_uncertain = result
-            self.pilot_status.set(text)
-            self._sync_pilot_button()
         self.queue_id = self.root.after(250, self._queue_check)
 
     def _load_staged_indexes(self):
@@ -716,22 +721,30 @@ class Dashboard:
 
     def _pilot_page(self):
         self._page_header("Windows blocking pilot",
-                          "Test one temporary outbound rule. Ordinary monitoring and country selections stay unchanged.")
+                          "Try one temporary private IP range. Monitoring and country selections stay unchanged.")
         panel = self._panel(self.main, pad=20)
         panel.pack(fill="x")
-        self._tk_label(panel, "Outbound connection test", size=15, bold=True).pack(anchor="w")
+        self._tk_label(panel, "Outbound IP range test", size=15, bold=True).pack(anchor="w")
         self._tk_label(panel,
-                       "On Little Bro, open Start-Little-Bro.cmd from the outbound pilot bundle and wait for PEER_READY.\n"
-                       "The test uses TCP 47836 and an unblocked control on TCP 47837. Windows asks for approval on Main.",
+                       "On Little Bro, open Start-Little-Bro.cmd and wait for PEER_READY.\n"
+                       "Main tests one /30 around Little Bro on TCP 47836. Only the test helper is affected. "
+                       "The rule turns off automatically after up to 20 seconds.",
                        size=10, color="muted", justify="left", wraplength=710).pack(anchor="w", pady=(7, 12))
+        self.pilot_entries = []
         for label, var in (("Main IPv4", self.pilot_local), ("Little Bro IPv4", self.pilot_peer)):
             row = tk.Frame(panel, bg=panel["bg"])
             row.pack(fill="x", pady=4)
             self._tk_label(row, label, size=10, anchor="w").pack(side="left", padx=(0, 12))
-            ttk.Entry(row, textvariable=var, width=22).pack(side="left")
-        self.pilot_button = self._button(panel, "Run outbound pilot", self._start_pilot, primary=True)
-        self.pilot_button.pack(anchor="w", pady=(12, 8))
-        self.pilot_button.configure(state="normal" if outbound_pilot.enabled() and not self.pilot_running and not self.pilot_uncertain else "disabled")
+            entry = ttk.Entry(row, textvariable=var, width=22)
+            entry.pack(side="left")
+            self.pilot_entries.append(entry)
+        controls = tk.Frame(panel, bg=panel["bg"])
+        controls.pack(anchor="w", pady=(12, 8))
+        self.pilot_button = self._button(controls, "Turn on range test", self._start_pilot, primary=True)
+        self.pilot_button.pack(side="left", padx=(0, 8))
+        self.pilot_off_button = self._button(controls, "Turn off", self._stop_pilot)
+        self.pilot_off_button.pack(side="left")
+        self._sync_pilot_button()
         if not outbound_pilot.enabled():
             self._tk_label(panel, "The package-pinned Windows pilot is not bundled in this build.",
                            color="warning", size=9).pack(anchor="w")
@@ -739,49 +752,67 @@ class Dashboard:
                        wraplength=710).pack(anchor="w", pady=(5, 0))
 
     def _sync_pilot_button(self):
+        for entry in self.pilot_entries:
+            if entry.winfo_exists():
+                entry.configure(state="disabled" if self.pilot_running else "normal")
         if self.pilot_button and self.pilot_button.winfo_exists():
             self.pilot_button.configure(state="disabled" if self.pilot_running or self.pilot_uncertain or not outbound_pilot.enabled() else "normal")
+        if self.pilot_off_button and self.pilot_off_button.winfo_exists():
+            self.pilot_off_button.configure(state="normal" if self.pilot_running and not self.pilot_off.is_set() else "disabled")
+
+    def _stop_pilot(self):
+        if self.pilot_running:
+            self.pilot_off.set()
+            self.pilot_status.set("Stopping. Waiting for the rule cleanup check…")
+            self._sync_pilot_button()
 
     def _start_pilot(self):
-        if self.pilot_running or not outbound_pilot.enabled():
+        if self.pilot_running or self.pilot_uncertain or not outbound_pilot.enabled():
             return
         try:
-            local, peer = outbound_pilot.endpoints(self.pilot_local.get(), self.pilot_peer.get())
+            local, peer, network = outbound_pilot.range_scope(self.pilot_local.get(), self.pilot_peer.get())
         except ValueError:
-            self.pilot_status.set("Enter two different private IPv4 host addresses.")
+            self.pilot_status.set("Use two different private IPv4 hosts. Little Bro must be inside a /30 that excludes Main.")
             return
         if not messagebox.askokcancel(
-            "Run temporary outbound pilot?",
-            f"Main {local} → Little Bro {peer}. Start the peer listener first.\n\n"
-            "Only the test executable and TCP port 47836 are covered by the temporary rule. "
-            "The test checks port 47837 remains reachable and verifies rule cleanup. "
-            "No country list is applied.",
+            "Turn on temporary range test?",
+            f"Main {local} → Little Bro {peer} in {network}. Start the peer listener first.\n\n"
+            "The rule covers only the test helper on IPv4/TCP 47836. TCP 47837 is the unblocked control. "
+            "Select Turn off to stop early. No country list is applied.",
             parent=self.root,
         ):
             return
+        self.pilot_off.clear()
         self.pilot_running = True
-        self.pilot_status.set("Waiting for Windows approval and pilot result…")
+        self.pilot_status.set("Waiting for Windows approval and baseline checks…")
         self._sync_pilot_button()
+
+        def on_state(active):
+            text = (f"ACTIVE · {network}. Test blocked and control delivered. Select Turn off to stop early."
+                    if active else "Checking cleanup and connection recovery…")
+            self.pilot_queue.put((text, False, False))
 
         def worker():
             uncertain = False
             try:
-                code = outbound_pilot.run(local, peer)
+                code = outbound_pilot.run_range(local, peer, self.pilot_off, on_state)
                 text = {
-                    0: "PASS. Baseline delivered. Test blocked and control delivered. Rule cleanup verified and both connections restored.",
-                    3: "STOP. The test and control did not both deliver before the trial. No pilot rule was added.",
-                    4: "INCONCLUSIVE. Rule cleanup was verified, but at least one connection check did not match.",
-                }.get(code, "STOP. The pilot did not confirm the result. Do not infer a block or cleanup from this status.")
+                    0: "OFF · PASS. Range test blocked, control delivered, rule removal verified, and both connections restored.",
+                    3: "OFF · Baseline failed. Start the Little Bro listener and try again. No rule was added.",
+                    4: "OFF · Cleanup verified. At least one connection check did not match. The test did not pass.",
+                    5: "OFF · Stopped before a blocking result was established. No pilot rule remains.",
+                }.get(code, "STOP · No verified final state. This result does not establish blocking or cleanup.")
+                uncertain = code not in (0, 3, 4, 5)
             except outbound_pilot.PilotCanceled:
-                text = "Canceled at the Windows prompt. The helper did not run."
+                text = "OFF · Canceled at the Windows prompt. The helper did not run."
             except outbound_pilot.PilotUnconfirmed:
                 uncertain = True
-                text = "Result unconfirmed. Wait for the helper to exit before running another pilot."
+                text = "Unconfirmed. Wait for the helper to exit. Do not assume the rule is off."
             except (ValueError, OSError) as exc:
-                text = f"Could not start the verified pilot. {exc}"
-            self.pilot_queue.put((text, uncertain))
+                text = f"OFF · Could not start the verified pilot. {exc}"
+            self.pilot_queue.put((text, True, uncertain))
 
-        Thread(target=worker, daemon=True, name="sentinel-outbound-pilot").start()
+        Thread(target=worker, daemon=True, name="sentinel-outbound-range").start()
 
     def _about(self):
         self._page_header("Privacy and safeguards", "Built from the ground up for modern Windows and Linux systems.")
@@ -1037,7 +1068,8 @@ class Dashboard:
 
     def exit(self):
         if self.pilot_running:
-            messagebox.showinfo("Pilot running", "Wait for the pilot result before closing Sentinel.", parent=self.root)
+            self._stop_pilot()
+            messagebox.showinfo("Stopping range test", "Wait for the cleanup result before closing Sentinel.", parent=self.root)
             return
         self.closed = True
         self._disable_history()

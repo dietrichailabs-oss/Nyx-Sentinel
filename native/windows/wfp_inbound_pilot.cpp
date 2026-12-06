@@ -116,10 +116,14 @@ static std::wstring guid_text(const GUID& guid) {
     return result;
 }
 
+constexpr UINT32 PilotRangeMask = 0xfffffffc;  // one /30 only
+
 struct Rule {
     std::array<FWPM_FILTER_CONDITION0, 5> conditions{};
     FWPM_FILTER0 filter{};
-    Rule(UINT32 local, UINT32 peer, FWP_BYTE_BLOB* app, GUID key, GUID layer, bool outbound = false) {
+    FWP_V4_ADDR_AND_MASK remote_range{};
+    Rule(UINT32 local, UINT32 peer, FWP_BYTE_BLOB* app, GUID key, GUID layer,
+         bool outbound = false, bool range = false) {
         for (auto& c : conditions) c.matchType = FWP_MATCH_EQUAL;
         conditions[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
         conditions[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
@@ -129,6 +133,15 @@ struct Rule {
         conditions[1].conditionValue.type = conditions[2].conditionValue.type = FWP_UINT32;
         conditions[1].conditionValue.uint32 = local;
         conditions[2].conditionValue.uint32 = peer;
+        if (range) {
+            const auto network = peer & PilotRangeMask;
+            if (!outbound || (local & PilotRangeMask) == network ||
+                peer == network || peer == (network | ~PilotRangeMask))
+                throw std::runtime_error("requires a /30 containing the peer host but not the local host");
+            remote_range = {network, PilotRangeMask};
+            conditions[2].conditionValue.type = FWP_V4_ADDR_MASK;
+            conditions[2].conditionValue.v4AddrMask = &remote_range;
+        }
         conditions[3].fieldKey = outbound ? FWPM_CONDITION_IP_REMOTE_PORT : FWPM_CONDITION_IP_LOCAL_PORT;
         conditions[3].conditionValue.type = FWP_UINT16;
         conditions[3].conditionValue.uint16 = Port;
@@ -154,6 +167,9 @@ struct Rule {
         case FWP_UINT8: return x.uint8 == y.uint8;
         case FWP_UINT16: return x.uint16 == y.uint16;
         case FWP_UINT32: return x.uint32 == y.uint32;
+        case FWP_V4_ADDR_MASK:
+            return x.v4AddrMask && y.v4AddrMask && x.v4AddrMask->addr == y.v4AddrMask->addr &&
+                x.v4AddrMask->mask == y.v4AddrMask->mask;
         case FWP_BYTE_BLOB_TYPE:
             return x.byteBlob && y.byteBlob && x.byteBlob->size > 0 &&
                 x.byteBlob->size == y.byteBlob->size && x.byteBlob->data && y.byteBlob->data &&
@@ -199,7 +215,8 @@ static void assert_absent(const GUID& key, const GUID& layer) {
     observer.close();
 }
 template<class WhileActive>
-static bool run_block(UINT32 local, UINT32 peer, bool outbound, WhileActive while_active) {
+static bool run_block(UINT32 local, UINT32 peer, bool outbound, WhileActive while_active,
+                      bool range = false, HANDLE off = nullptr) {
     StopSignal cancel;
     const auto app = app_id();
     const auto layer = new_key();
@@ -214,7 +231,7 @@ static bool run_block(UINT32 local, UINT32 peer, bool outbound, WhileActive whil
     sub.displayData.name = name;
     sub.weight = 0x7fff;
     check(FwpmSubLayerAdd0(owner.value, &sub, nullptr), "add dynamic sublayer");
-    Rule rule(local, peer, app.get(), key, layer, outbound);
+    Rule rule(local, peer, app.get(), key, layer, outbound, range);
     rule.filter.displayData.name = name;
     UINT64 id = 0;
     check(FwpmFilterAdd0(owner.value, &rule.filter, nullptr, &id), "add one scoped filter");
@@ -223,10 +240,16 @@ static bool run_block(UINT32 local, UINT32 peer, bool outbound, WhileActive whil
     std::unique_ptr<FWPM_FILTER0, WfpFree> found(raw);
     if (!found || found->filterId != id || !rule.verified(*found))
         throw std::runtime_error("proposed filter did not match exactly");
-    if (WaitForSingleObject(stop_event, 0) != WAIT_TIMEOUT)
-        throw std::runtime_error("canceled before commit");
+    if (WaitForSingleObject(stop_event, 0) != WAIT_TIMEOUT ||
+        (off && WaitForSingleObject(off, 0) != WAIT_TIMEOUT)) {
+        check(FwpmTransactionAbort0(owner.value), "abort canceled filter");
+        owner.close();
+        assert_absent(key, layer);
+        return false;
+    }
     check(FwpmTransactionCommit0(owner.value), "commit scoped filter");
-    std::wcout << L"ACTIVE filter_id=" << id << (outbound ? L" scope=outbound_two_bounded_probes" : L" lease_seconds=30") << std::endl;
+    std::wcout << L"ACTIVE filter_id=" << id << (range ? L" scope=outbound_private_ipv4_slash30" :
+        outbound ? L" scope=outbound_two_bounded_probes" : L" lease_seconds=30") << std::endl;
     bool result = false;
     try {
         result = while_active();
