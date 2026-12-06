@@ -1,0 +1,31 @@
+name: Sentinel targeted Windows pilot checks
+on:
+  push:
+    branches: [engineering/windows-enforcement-pilot]
+    paths:
+      - '.github/workflows/windows-pilot-checks.yml'
+      - 'nyx_sentinel/gui.py'
+      - 'nyx_sentinel/countries_data.py'
+      - 'native/windows/wfp_packet_probe.py'
+      - 'tests/test_country_search_desktop.py'
+      - 'tests/test_wfp_packet_probe.py'
+permissions:
+  contents: read
+jobs:
+  focused-windows:
+    runs-on: windows-2022
+    timeout-minutes: 8
+    env:
+      NYX_REQUIRE_TK_TEST: '1'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Test live Tk country filtering without a download or policy change
+        run: python -m unittest discover -s tests -p test_country_search_desktop.py -v
+      - name: Check synthetic TCP and UDP fixture on IPv4 and IPv6 loopback
+        run: python -m unittest discover -s tests -p test_wfp_packet_probe.py -v
