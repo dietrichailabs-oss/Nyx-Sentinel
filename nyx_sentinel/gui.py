@@ -21,6 +21,7 @@ from .history import HistoryStore, export_rows, default_history_path
 from .policy import validate_list
 from .ranges import ListError, RangeIndex, parse_list
 from .window_chrome import apply_caption_colors
+from . import outbound_pilot
 
 DARK = {
     "base": "#091321", "shell": "#0B1625", "surface": "#122137", "subtle": "#17283F",
@@ -34,7 +35,7 @@ LIGHT = {
 }
 NAV = (("Overview", "overview"), ("Connections", "connections"),
        ("Country blocking", "countries"), ("IP blocklists", "lists"),
-       ("History & privacy", "history"),
+       ("Blocking pilot", "pilot"), ("History & privacy", "history"),
        ("About & safety", "about"))
 
 
@@ -80,6 +81,13 @@ class Dashboard:
         self.closed = False
         self.current_country = "US"
         self.download_busy = False
+        self.pilot_running = False
+        self.pilot_uncertain = False
+        self.pilot_button = None
+        self.pilot_queue = SimpleQueue()
+        self.pilot_local = tk.StringVar(value=outbound_pilot.DEFAULT_MAIN)
+        self.pilot_peer = tk.StringVar(value=outbound_pilot.DEFAULT_PEER)
+        self.pilot_status = tk.StringVar(value="Not run. Country rules remain inactive.")
         self.country_queue: SimpleQueue = SimpleQueue()
         self.review_endpoint = review_endpoint
         self.review_queue: SimpleQueue = SimpleQueue()
@@ -167,6 +175,7 @@ class Dashboard:
         self.download_button = None
         self.stage_country_button = None
         self.review_button = None
+        self.pilot_button = None
 
         # Header blends into the real Windows titlebar via DWM caption colors.
         header = tk.Frame(self.root, bg=p["shell"], height=72)
@@ -250,6 +259,8 @@ class Dashboard:
             self._lists()
         elif self.page == "history":
             self._history_page()
+        elif self.page == "pilot":
+            self._pilot_page()
         else:
             self._about()
 
@@ -355,6 +366,9 @@ class Dashboard:
         self.country_query.trace_add("write", self._filter_country_choices)
         self.download_button = self._button(left, "Download / refresh country data", self._download_country, primary=True)
         self.download_button.pack(fill="x", pady=(15, 9))
+        if outbound_pilot.enabled():
+            self._tk_label(left, "Country feed downloads are off in the pilot build.", size=9,
+                           color="muted").pack(anchor="w", pady=(0, 6))
         self.stage_country_button = self._button(left, "Stage this country for blocking", self._stage_country)
         self.stage_country_button.pack(fill="x")
         self._filter_country_choices()
@@ -405,7 +419,7 @@ class Dashboard:
     def _sync_country_actions(self):
         selected = self._country_is_selected()
         if self.download_button and self.download_button.winfo_exists():
-            self.download_button.configure(state="normal" if selected and not self.download_busy else "disabled")
+            self.download_button.configure(state="normal" if selected and not self.download_busy and not outbound_pilot.enabled() else "disabled")
         if self.stage_country_button and self.stage_country_button.winfo_exists():
             self.stage_country_button.configure(state="normal" if selected else "disabled")
 
@@ -480,7 +494,7 @@ class Dashboard:
         self.stat_countries.set(str(len(self.staged)))
 
     def _download_country(self):
-        if self.download_busy or not self._country_is_selected():
+        if self.download_busy or outbound_pilot.enabled() or not self._country_is_selected():
             return
         code = self.current_country
         self.download_busy = True
@@ -521,6 +535,15 @@ class Dashboard:
                     self.review_button.configure(state="normal")
         except Empty:
             pass
+        try:
+            result = self.pilot_queue.get_nowait()
+        except Empty:
+            pass
+        else:
+            self.pilot_running = False
+            text, self.pilot_uncertain = result
+            self.pilot_status.set(text)
+            self._sync_pilot_button()
         self.queue_id = self.root.after(250, self._queue_check)
 
     def _load_staged_indexes(self):
@@ -690,6 +713,75 @@ class Dashboard:
             messagebox.showinfo("Export complete", f"{count} observations exported locally.", parent=self.root)
         except Exception as exc:
             messagebox.showerror("Export failed", str(exc), parent=self.root)
+
+    def _pilot_page(self):
+        self._page_header("Windows blocking pilot",
+                          "Test one temporary outbound rule. Ordinary monitoring and country selections stay unchanged.")
+        panel = self._panel(self.main, pad=20)
+        panel.pack(fill="x")
+        self._tk_label(panel, "Outbound connection test", size=15, bold=True).pack(anchor="w")
+        self._tk_label(panel,
+                       "On Little Bro, open Start-Little-Bro.cmd from the outbound pilot bundle and wait for PEER_READY.\n"
+                       "The test uses TCP 47836 and an unblocked control on TCP 47837. Windows asks for approval on Main.",
+                       size=10, color="muted", justify="left", wraplength=710).pack(anchor="w", pady=(7, 12))
+        for label, var in (("Main IPv4", self.pilot_local), ("Little Bro IPv4", self.pilot_peer)):
+            row = tk.Frame(panel, bg=panel["bg"])
+            row.pack(fill="x", pady=4)
+            self._tk_label(row, label, size=10, anchor="w").pack(side="left", padx=(0, 12))
+            ttk.Entry(row, textvariable=var, width=22).pack(side="left")
+        self.pilot_button = self._button(panel, "Run outbound pilot", self._start_pilot, primary=True)
+        self.pilot_button.pack(anchor="w", pady=(12, 8))
+        self.pilot_button.configure(state="normal" if outbound_pilot.enabled() and not self.pilot_running and not self.pilot_uncertain else "disabled")
+        if not outbound_pilot.enabled():
+            self._tk_label(panel, "The package-pinned Windows pilot is not bundled in this build.",
+                           color="warning", size=9).pack(anchor="w")
+        self._tk_label(panel, textvariable=self.pilot_status, size=10, justify="left",
+                       wraplength=710).pack(anchor="w", pady=(5, 0))
+
+    def _sync_pilot_button(self):
+        if self.pilot_button and self.pilot_button.winfo_exists():
+            self.pilot_button.configure(state="disabled" if self.pilot_running or self.pilot_uncertain or not outbound_pilot.enabled() else "normal")
+
+    def _start_pilot(self):
+        if self.pilot_running or not outbound_pilot.enabled():
+            return
+        try:
+            local, peer = outbound_pilot.endpoints(self.pilot_local.get(), self.pilot_peer.get())
+        except ValueError:
+            self.pilot_status.set("Enter two different private IPv4 host addresses.")
+            return
+        if not messagebox.askokcancel(
+            "Run temporary outbound pilot?",
+            f"Main {local} → Little Bro {peer}. Start the peer listener first.\n\n"
+            "Only the test executable and TCP port 47836 are covered by the temporary rule. "
+            "The test checks port 47837 remains reachable and verifies rule cleanup. "
+            "No country list is applied.",
+            parent=self.root,
+        ):
+            return
+        self.pilot_running = True
+        self.pilot_status.set("Waiting for Windows approval and pilot result…")
+        self._sync_pilot_button()
+
+        def worker():
+            uncertain = False
+            try:
+                code = outbound_pilot.run(local, peer)
+                text = {
+                    0: "PASS. Baseline delivered. Test blocked and control delivered. Rule cleanup verified and both connections restored.",
+                    3: "STOP. The test and control did not both deliver before the trial. No pilot rule was added.",
+                    4: "INCONCLUSIVE. Rule cleanup was verified, but at least one connection check did not match.",
+                }.get(code, "STOP. The pilot did not confirm the result. Do not infer a block or cleanup from this status.")
+            except outbound_pilot.PilotCanceled:
+                text = "Canceled at the Windows prompt. The helper did not run."
+            except outbound_pilot.PilotUnconfirmed:
+                uncertain = True
+                text = "Result unconfirmed. Wait for the helper to exit before running another pilot."
+            except (ValueError, OSError) as exc:
+                text = f"Could not start the verified pilot. {exc}"
+            self.pilot_queue.put((text, uncertain))
+
+        Thread(target=worker, daemon=True, name="sentinel-outbound-pilot").start()
 
     def _about(self):
         self._page_header("Privacy and safeguards", "Built from the ground up for modern Windows and Linux systems.")
@@ -944,6 +1036,9 @@ class Dashboard:
         self._render_history()
 
     def exit(self):
+        if self.pilot_running:
+            messagebox.showinfo("Pilot running", "Wait for the pilot result before closing Sentinel.", parent=self.root)
+            return
         self.closed = True
         self._disable_history()
         if self.poll_id is not None:

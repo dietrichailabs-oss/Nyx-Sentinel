@@ -20,7 +20,7 @@ SOURCE = Path(__file__).resolve().parents[2]
 APP = 'NyxSentinelPreview'
 MODULES = ('__init__', 'countries_data', 'country', 'enforcement', 'feeds', 'gui', 'history',
            'monitor', 'observations', 'policy', 'ranges', 'window_chrome',
-           'review_wire', 'winpipe', 'windows_status')
+           'review_wire', 'winpipe', 'windows_status', 'outbound_pilot', 'pilot_build')
 ASSETS = ('sentinel_banner.png', 'sentinel_icon.ico', 'sentinel_icon.png')
 RECIPE = ('desktop_entry.py', 'desktop.spec', 'installer.iss', 'INSTALL.md')
 

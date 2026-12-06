@@ -132,15 +132,17 @@ static bool phase(const char* label, UINT32 local, UINT32 peer, Result expect) {
     return t == expect && c == Result::Echo;
 }
 static int run_automatic(UINT32 local, UINT32 peer) {
-    if (!phase("BASELINE", local, peer, Result::Echo))
-        throw std::runtime_error("baseline not established; firewall unchanged");
+    if (!phase("BASELINE", local, peer, Result::Echo)) {
+        std::wcout << L"STOP baseline not established; firewall unchanged" << std::endl;
+        return 3;
+    }
     const bool active = run_block(local, peer, true, [&] {
         const bool observed = phase("DURING", local, peer, Result::ConnectDenied);
         return observed && WaitForSingleObject(stop_event, 0) == WAIT_TIMEOUT;
     });
     const bool after = phase("AFTER", local, peer, Result::Echo);
     std::wcout << (active && after ? L"OUTBOUND_PILOT_PASS" : L"OUTBOUND_PILOT_INCONCLUSIVE") << std::endl;
-    return active && after ? 0 : 2;
+    return active && after ? 0 : 4;
 }
 int wmain(int argc, wchar_t** argv) {
     try {

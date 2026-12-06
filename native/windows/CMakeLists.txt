@@ -45,5 +45,6 @@ target_compile_definitions(nyx-sentinel-auto-outbound PRIVATE _WIN32_WINNT=0x0A0
 target_link_libraries(nyx-sentinel-auto-outbound PRIVATE fwpuclnt ws2_32 rpcrt4 ole32)
 if(MSVC)
   target_compile_options(nyx-sentinel-auto-outbound PRIVATE /W4 /sdl)
+  target_link_options(nyx-sentinel-auto-outbound PRIVATE /DEPENDENTLOADFLAG:0x800)
   set_property(TARGET nyx-sentinel-auto-outbound PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
