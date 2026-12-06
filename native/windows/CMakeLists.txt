@@ -28,3 +28,13 @@ target_link_libraries(nyx-sentinel-wfp-readonly PRIVATE fwpuclnt ws2_32 rpcrt4 o
 if(MSVC)
   target_compile_options(nyx-sentinel-wfp-readonly PRIVATE /W4 /sdl)
 endif()
+
+# Deliberate, separately packaged one-app inbound pilot. Never run mutation in hosted CI.
+add_executable(nyx-sentinel-inbound-pilot wfp_inbound_pilot.cpp)
+target_compile_features(nyx-sentinel-inbound-pilot PRIVATE cxx_std_17)
+target_compile_definitions(nyx-sentinel-inbound-pilot PRIVATE _WIN32_WINNT=0x0A00 UNICODE _UNICODE)
+target_link_libraries(nyx-sentinel-inbound-pilot PRIVATE fwpuclnt ws2_32 rpcrt4 ole32)
+if(MSVC)
+  target_compile_options(nyx-sentinel-inbound-pilot PRIVATE /W4 /sdl)
+  set_property(TARGET nyx-sentinel-inbound-pilot PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
