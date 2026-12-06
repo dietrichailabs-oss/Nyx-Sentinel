@@ -9,6 +9,7 @@
 #include <array>
 #include <cstring>
 #include <iostream>
+#include <future>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -118,7 +119,7 @@ static std::wstring guid_text(const GUID& guid) {
 struct Rule {
     std::array<FWPM_FILTER_CONDITION0, 5> conditions{};
     FWPM_FILTER0 filter{};
-    Rule(UINT32 local, UINT32 peer, FWP_BYTE_BLOB* app, GUID key, GUID layer) {
+    Rule(UINT32 local, UINT32 peer, FWP_BYTE_BLOB* app, GUID key, GUID layer, bool outbound = false) {
         for (auto& c : conditions) c.matchType = FWP_MATCH_EQUAL;
         conditions[0].fieldKey = FWPM_CONDITION_ALE_APP_ID;
         conditions[0].conditionValue.type = FWP_BYTE_BLOB_TYPE;
@@ -128,14 +129,14 @@ struct Rule {
         conditions[1].conditionValue.type = conditions[2].conditionValue.type = FWP_UINT32;
         conditions[1].conditionValue.uint32 = local;
         conditions[2].conditionValue.uint32 = peer;
-        conditions[3].fieldKey = FWPM_CONDITION_IP_LOCAL_PORT;
+        conditions[3].fieldKey = outbound ? FWPM_CONDITION_IP_REMOTE_PORT : FWPM_CONDITION_IP_LOCAL_PORT;
         conditions[3].conditionValue.type = FWP_UINT16;
         conditions[3].conditionValue.uint16 = Port;
         conditions[4].fieldKey = FWPM_CONDITION_IP_PROTOCOL;
         conditions[4].conditionValue.type = FWP_UINT8;
         conditions[4].conditionValue.uint8 = IPPROTO_TCP;
         filter.filterKey = key;
-        filter.layerKey = FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4;
+        filter.layerKey = outbound ? FWPM_LAYER_ALE_AUTH_CONNECT_V4 : FWPM_LAYER_ALE_AUTH_RECV_ACCEPT_V4;
         filter.subLayerKey = layer;
         filter.action.type = FWP_ACTION_BLOCK;
         filter.weight.type = FWP_EMPTY;
@@ -197,7 +198,8 @@ static void assert_absent(const GUID& key, const GUID& layer) {
         throw std::runtime_error("independent cleanup readback not confirmed");
     observer.close();
 }
-static int block(UINT32 local, UINT32 peer) {
+template<class WhileActive>
+static bool run_block(UINT32 local, UINT32 peer, bool outbound, WhileActive while_active) {
     StopSignal cancel;
     const auto app = app_id();
     const auto layer = new_key();
@@ -206,16 +208,16 @@ static int block(UINT32 local, UINT32 peer) {
     Session owner;
     owner.open(true);
     check(FwpmTransactionBegin0(owner.value, 0), "begin install transaction");
-    wchar_t name[] = L"Nyx Sentinel inbound pilot";
+    wchar_t name[] = L"Nyx Sentinel scoped pilot";
     FWPM_SUBLAYER0 sub{};
     sub.subLayerKey = layer;
     sub.displayData.name = name;
     sub.weight = 0x7fff;
     check(FwpmSubLayerAdd0(owner.value, &sub, nullptr), "add dynamic sublayer");
-    Rule rule(local, peer, app.get(), key, layer);
+    Rule rule(local, peer, app.get(), key, layer, outbound);
     rule.filter.displayData.name = name;
     UINT64 id = 0;
-    check(FwpmFilterAdd0(owner.value, &rule.filter, nullptr, &id), "add one inbound filter");
+    check(FwpmFilterAdd0(owner.value, &rule.filter, nullptr, &id), "add one scoped filter");
     FWPM_FILTER0* raw = nullptr;
     check(FwpmFilterGetByKey0(owner.value, &key, &raw), "read back proposed filter");
     std::unique_ptr<FWPM_FILTER0, WfpFree> found(raw);
@@ -224,14 +226,27 @@ static int block(UINT32 local, UINT32 peer) {
     if (WaitForSingleObject(stop_event, 0) != WAIT_TIMEOUT)
         throw std::runtime_error("canceled before commit");
     check(FwpmTransactionCommit0(owner.value), "commit scoped filter");
-    std::wcout << L"ACTIVE filter_id=" << id << L" lease_seconds=30" << std::endl;
-    const auto wait = WaitForSingleObject(stop_event, LeaseMs);
+    std::wcout << L"ACTIVE filter_id=" << id << (outbound ? L" scope=outbound_two_bounded_probes" : L" lease_seconds=30") << std::endl;
+    bool result = false;
+    try {
+        result = while_active();
+    } catch (...) {
+        owner.close();
+        assert_absent(key, layer);
+        std::wcout << L"CLEANUP_CONFIRMED own_filter_and_sublayer_absent" << std::endl;
+        throw;
+    }
     owner.close();
     assert_absent(key, layer);
-    if (wait != WAIT_TIMEOUT && wait != WAIT_OBJECT_0)
-        throw std::runtime_error("lease timer failed after cleanup");
     std::wcout << L"CLEANUP_CONFIRMED own_filter_and_sublayer_absent" << std::endl;
-    return 0;
+    return result;
+}
+#ifndef NYX_AUTO_OUTBOUND
+static int block(UINT32 local, UINT32 peer) {
+    return run_block(local, peer, false, [] {
+        const auto wait = WaitForSingleObject(stop_event, LeaseMs);
+        return wait == WAIT_TIMEOUT || wait == WAIT_OBJECT_0;
+    }) ? 0 : 2;
 }
 static bool ipv4_assigned(UINT32 local) {
     Tcp s(socket(AF_INET, SOCK_STREAM, IPPROTO_TCP));
@@ -329,3 +344,7 @@ int wmain(int argc, wchar_t** argv) {
         return 2;
     }
 }
+
+#else
+#include "wfp_auto_outbound.inc"
+#endif
