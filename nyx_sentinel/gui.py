@@ -400,7 +400,7 @@ class Dashboard:
 
     def _country_is_selected(self):
         choice = self.country_choice
-        return bool(choice and choice.winfo_exists() and choice.get() == _country_label(self.current_country))
+        return bool(choice and choice.winfo_exists() and self.country_query.get() == _country_label(self.current_country))
 
     def _sync_country_actions(self):
         selected = self._country_is_selected()
@@ -416,7 +416,7 @@ class Dashboard:
             labels = tuple(self._country_names)
             hint = "Type a country name or ISO code to search."
         else:
-            labels = tuple(_country_label(code) for code in country_matches(self.country_choice.get()))
+            labels = tuple(_country_label(code) for code in country_matches(self.country_query.get()))
             count = len(labels)
             if count == 0:
                 hint = "No matching countries."
