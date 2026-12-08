@@ -321,7 +321,8 @@ class CountryStore:
         return distinct
 
 
-    def compile_staged(self, *, essential, directions, lease_seconds, exceptions=()) -> CountryPlan:
+    def compile_staged(self, *, essential, directions, lease_seconds, exceptions=(),
+                       local_records=(), expected_codes=None) -> CountryPlan:
         """Compile the exact selected local feeds into the shared bounded policy.
 
         No download, elevation, file write or activation. Essential endpoint
@@ -330,6 +331,8 @@ class CountryStore:
         bind approval to its digest; cache checksums are not authentication.
         """
         codes = self.staged()
+        if expected_codes is not None and codes != expected_codes:
+            raise CountryError("staged country selection changed; reopen the policy draft")
         if not codes:
             raise CountryError("no staged country selection")
         provenance = []
@@ -344,6 +347,7 @@ class CountryStore:
                     net = ip_network(prefix, strict=True)
                     yield RangeRecord(int(net.network_address),
                                       int(net.broadcast_address), net.version)
+            yield from local_records
 
         plan = build_plan(records(), essential=essential, exceptions=exceptions,
                           directions=directions, lease_seconds=lease_seconds)

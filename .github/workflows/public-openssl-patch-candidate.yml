@@ -1,9 +1,16 @@
 name: Sentinel upstream OpenSSL patch candidate (build only)
 on:
   push:
-    branches: [engineering/country-search-convergence]
+    branches: [engineering/country-search-convergence, engineering/desktop-policy-preflight]
     paths:
       - '.github/workflows/public-openssl-patch-candidate.yml'
+      - 'nyx_sentinel/policy_preflight.py'
+      - 'nyx_sentinel/enforcement.py'
+      - 'nyx_sentinel/country.py'
+      - 'nyx_sentinel/gui.py'
+      - 'tests/test_policy_preflight.py'
+      - 'packaging/windows/build_preview.py'
+      - 'packaging/windows/desktop.spec'
 permissions:
   contents: read
 jobs:
@@ -29,7 +36,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/engineering/country-search-convergence') { throw 'unexpected execution environment' }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight')) { throw 'unexpected execution environment' }
           if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'source identity mismatch' }
           $upstream = Join-Path $env:GITHUB_WORKSPACE 'upstream-openssl'
           if ((git -C $upstream rev-parse HEAD) -ne 'ef8a8d56d8eb5285bef39a1c6c9887f48b9b9d58') { throw 'upstream identity mismatch' }
@@ -98,11 +105,20 @@ jobs:
           if ($LASTEXITCODE) { throw 'dependency installation failed' }
           & $py -m pip check
           if ($LASTEXITCODE) { throw 'dependency consistency check failed' }
+      - name: Exercise actual Tk draft, export, and Windows capacity guard (synthetic only)
+        if: github.ref == 'refs/heads/engineering/desktop-policy-preflight'
+        shell: pwsh
+        env:
+          NYX_REQUIRE_TK_TEST: '1'
+        run: |
+          $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
+          & $py -m unittest discover -s tests -p test_policy_preflight.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Compile only the existing monitor desktop allowlist
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/engineering/country-search-convergence') { throw 'unexpected execution environment' }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight')) { throw 'unexpected execution environment' }
           if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'source identity mismatch' }
           $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
           $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
@@ -199,7 +215,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/engineering/country-search-convergence' -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel') { throw 'Unexpected execution environment' }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight') -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel') { throw 'Unexpected execution environment' }
           $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
           $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
           $probe = @'

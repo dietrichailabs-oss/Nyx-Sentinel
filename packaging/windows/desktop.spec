@@ -20,7 +20,7 @@ for name, source, kind in a.pure:
         if name not in allowed_names or not Path(source).resolve().is_relative_to(root.resolve()):
             raise RuntimeError('Unexpected application module: ' + name)
 required = {'nyx_sentinel.country', 'nyx_sentinel.enforcement', 'nyx_sentinel.gui',
-            'nyx_sentinel.windows_status', 'nyx_sentinel.review_wire', 'nyx_sentinel.winpipe'}
+            'nyx_sentinel.policy_preflight', 'nyx_sentinel.windows_status', 'nyx_sentinel.review_wire', 'nyx_sentinel.winpipe'}
 if not required.issubset({name for name, source, kind in a.pure}):
     raise RuntimeError('Required monitor-only desktop import missing from bundle analysis')
 pyz = PYZ(a.pure)

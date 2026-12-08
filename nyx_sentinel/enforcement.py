@@ -79,12 +79,15 @@ class BlockPlan:
     def prefix_count(self):
         return len(self.ipv4) + len(self.ipv6)
 
+    def canonical_bytes(self):
+        return json.dumps({'ipv4': self.ipv4, 'ipv6': self.ipv6,
+                           'directions': self.directions, 'lease_seconds': self.lease_seconds,
+                           'protected': self.protected, 'essential': self.essential},
+                          sort_keys=True, separators=(',', ':')).encode('ascii')
+
     @property
     def digest(self):
-        payload = json.dumps({'ipv4': self.ipv4, 'ipv6': self.ipv6,
-                              'directions': self.directions, 'lease_seconds': self.lease_seconds,
-                              'protected': self.protected, 'essential': self.essential}, sort_keys=True, separators=(',', ':'))
-        return sha256(payload.encode('ascii')).hexdigest()
+        return sha256(self.canonical_bytes()).hexdigest()
 
 
 def build_plan(records, *, essential, exceptions=(), directions=('in', 'out'), lease_seconds=60):
@@ -209,11 +212,17 @@ def render_nft(plan, table):
     return '\n'.join(lines) + '\n'
 
 
+def wfp_filter_count(plan):
+    """Count the current one-prefix-per-direction Windows renderer's filters."""
+    return plan.prefix_count * len(plan.directions)
+
+
 def render_wfp(plan):
     """Strict text protocol for a manually elevated, session-bound WFP helper."""
     validate_plan(plan)
-    if plan.prefix_count * len(plan.directions) > MAX_WINDOWS_FILTERS:
+    count = wfp_filter_count(plan)
+    if count > MAX_WINDOWS_FILTERS:
         raise ListError('WFP lab filter ceiling exceeded; large-country scaling not yet qualified')
-    lines = [f'NYX_SENTINEL_LAB_V2 {plan.lease_seconds} {plan.prefix_count * len(plan.directions)}']
+    lines = [f'NYX_SENTINEL_LAB_V2 {plan.lease_seconds} {count}']
     lines.extend(f'{d} {p}' for d in plan.directions for p in (*plan.ipv4, *plan.ipv6))
     return '\n'.join(lines) + '\n'

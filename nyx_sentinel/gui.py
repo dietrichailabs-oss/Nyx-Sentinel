@@ -18,8 +18,8 @@ from .country import CountryError, CountryStore, CountryFeed
 from .monitor import collect_connections
 from .observations import FrequencyTracker
 from .history import HistoryStore, export_rows, default_history_path
-from .policy import validate_list
-from .ranges import ListError, RangeIndex, parse_list
+from .policy_preflight import load_local_list, make_policy_draft
+from .ranges import ListError, RangeIndex
 from .window_chrome import apply_caption_colors
 
 DARK = {
@@ -34,7 +34,7 @@ LIGHT = {
 }
 NAV = (("Overview", "overview"), ("Connections", "connections"),
        ("Country blocking", "countries"), ("IP blocklists", "lists"),
-       ("History & privacy", "history"),
+       ("Policy draft", "policy"), ("History & privacy", "history"),
        ("About & safety", "about"))
 
 
@@ -90,6 +90,7 @@ class Dashboard:
         self.country_store = CountryStore()
         self.country_indexes: dict[str, RangeIndex] = {}
         self.legacy_index: RangeIndex | None = None
+        self.local_ip_list = None
         self.legacy_name = "No local list loaded"
         self.samples: deque[int] = deque(maxlen=90)
         self.history: deque[tuple[str, ...]] = deque(maxlen=2500)
@@ -248,6 +249,8 @@ class Dashboard:
             self._countries()
         elif self.page == "lists":
             self._lists()
+        elif self.page == "policy":
+            self._policy_page()
         elif self.page == "history":
             self._history_page()
         else:
@@ -814,18 +817,40 @@ class Dashboard:
         if not filename:
             return
         try:
-            path = Path(filename)
-            if path.stat().st_size > 64 * 1024 * 1024:
-                raise ListError("file exceeds 64 MiB limit")
-            records = parse_list(path.read_bytes(), "auto")
-            report = validate_list(records)
-            self.legacy_index = RangeIndex(records)
-            self.legacy_name = f"{path.name}: {report.blocked:,} block ranges; indicator-only"
+            imported = load_local_list(Path(filename))
+            index = RangeIndex(imported.records)
+            self.legacy_index, self.local_ip_list = index, imported
+            self.legacy_name = f"{imported.name}: {imported.block_count:,} block ranges; indicator-only"
             if self.page == "lists":
                 self.legacy_label.configure(text=self.legacy_name)
             self.notice_var.set(self.legacy_name + "; firewall unchanged")
         except (OSError, ListError, ValueError) as exc:
             messagebox.showerror("List rejected", str(exc))
+
+    def _policy_page(self):
+        self._page_header("Blocking policy draft",
+                          "Preview exactly what a future rule would cover. This screen never enables blocking.")
+        panel = self._panel(self.main, pad=21)
+        panel.pack(fill="x")
+        countries = ", ".join(sorted(self.staged)) or "None"
+        local = self.local_ip_list.name if self.local_ip_list else "None"
+        self._tk_label(panel, f"Staged countries: {countries}\nImported IP list: {local}",
+                       justify="left", wraplength=690).pack(anchor="w")
+        self._button(panel, "Prepare a policy draft", self._open_policy_draft, primary=True).pack(
+            anchor="w", pady=(13, 0))
+
+    def _open_policy_draft(self):
+        if self.download_busy:
+            messagebox.showinfo("Country refresh in progress",
+                                "Wait for the refresh before taking a policy snapshot.", parent=self.root)
+            return
+        countries = tuple(sorted(self.staged))
+        local = self.local_ip_list
+        if not countries and local is None:
+            messagebox.showinfo("No policy sources",
+                                "Stage a country or import a local IP list first.", parent=self.root)
+            return
+        PolicyDraftWindow(self, countries, local)
 
     def _indicator(self, ip: str) -> str:
         if not ip:
@@ -952,6 +977,167 @@ class Dashboard:
             self.root.after_cancel(self.queue_id)
         self.root.destroy()
 
+
+
+class PolicyDraftWindow:
+    """One local snapshot. Inputs are locked until the result is reviewed or reset."""
+
+    def __init__(self, dashboard, countries, local):
+        self.dashboard = dashboard
+        self.countries, self.local = countries, local
+        self.result = None
+        self.ready = SimpleQueue()
+        self.pending = False
+        self.window = tk.Toplevel(dashboard.root)
+        self.window.title("Review blocking policy draft")
+        self.window.transient(dashboard.root)
+        self.window.geometry("760x620")
+        self.window.minsize(630, 545)
+        self.window.configure(bg=dashboard.palette["surface"], padx=18, pady=14)
+        self.window.protocol("WM_DELETE_WINDOW", self.close)
+        self.poll_id = None
+        self.include_countries = tk.BooleanVar(self.window, value=bool(countries))
+        self.include_list = tk.BooleanVar(self.window, value=not countries and local is not None)
+        self.inbound = tk.BooleanVar(self.window, value=True)
+        self.outbound = tk.BooleanVar(self.window, value=True)
+        self.lease = tk.StringVar(self.window, value="60")
+        self.status = tk.StringVar(self.window, value="Enter the essential endpoints to exclude.")
+        label = dashboard._tk_label
+        label(self.window, "Sources", size=13, bold=True).pack(anchor="w")
+        checks = (
+            (f"Include {len(countries):,} staged countries", self.include_countries, bool(countries)),
+            ("Include imported IP list", self.include_list, local is not None),
+        )
+        self.inputs = []
+        for title, var, available in checks:
+            box = ttk.Checkbutton(self.window, text=title, variable=var,
+                                  state="normal" if available else "disabled")
+            box.pack(anchor="w")
+            if available:
+                self.inputs.append(box)
+        controls = tk.Frame(self.window, bg=self.window["bg"])
+        controls.pack(anchor="w", pady=(6, 8))
+        for title, var in (("Inbound", self.inbound), ("Outbound", self.outbound)):
+            box = ttk.Checkbutton(controls, text=title, variable=var)
+            box.pack(side="left", padx=(0, 12))
+            self.inputs.append(box)
+        label(controls, "Lease (seconds)").pack(side="left", padx=(0, 8))
+        entry = ttk.Entry(controls, textvariable=self.lease, width=5)
+        entry.pack(side="left")
+        self.inputs.append(entry)
+        label(self.window, "Essential networks to exclude", bold=True).pack(anchor="w")
+        label(self.window, "One CIDR per line. Include local networks, gateways, DNS, VPN and management endpoints.",
+              wraplength=670, justify="left").pack(anchor="w")
+        box_style = {"bg": dashboard.palette["input"], "fg": dashboard.palette["text"],
+                     "insertbackground": dashboard.palette["text"], "relief": "flat"}
+        self.essential = tk.Text(self.window, height=4, wrap="none", **box_style)
+        self.essential.pack(fill="x", pady=(3, 10))
+        self.inputs.append(self.essential)
+        buttons = tk.Frame(self.window, bg=self.window["bg"])
+        buttons.pack(anchor="w")
+        self.build = dashboard._button(buttons, "Build draft", self.compile, primary=True)
+        self.edit = dashboard._button(buttons, "Edit inputs", self.reset)
+        self.save = dashboard._button(buttons, "Save draft JSON", self.export)
+        for button in (self.build, self.edit, self.save):
+            button.pack(side="left", padx=(0, 8))
+        self.edit.configure(state="disabled")
+        self.save.configure(state="disabled")
+        label(self.window, textvariable=self.status, justify="left", wraplength=650).pack(anchor="w", pady=(10, 4))
+        result_area = tk.Frame(self.window)
+        result_area.pack(fill="both", expand=True)
+        self.output = tk.Text(result_area, height=8, wrap="word", state="disabled", **box_style)
+        scrollbar = ttk.Scrollbar(result_area, orient="vertical", command=self.output.yview)
+        scrollbar.pack(side="right", fill="y")
+        self.output.configure(yscrollcommand=scrollbar.set)
+        self.output.pack(side="left", fill="both", expand=True)
+        self.window.grab_set()
+        self.essential.focus_set()
+
+    def _output(self, value):
+        self.output.configure(state="normal")
+        self.output.delete("1.0", "end")
+        self.output.insert("1.0", value)
+        self.output.configure(state="disabled")
+
+    def _set_inputs(self, state):
+        for widget in self.inputs:
+            widget.configure(state=state)
+
+    def compile(self):
+        if self.pending or self.result is not None:
+            return
+        store = self.dashboard.country_store
+        text = self.essential.get("1.0", "end-1c")
+        countries = self.countries if self.include_countries.get() else ()
+        local = self.local if self.include_list.get() else None
+        directions = tuple(d for d, v in (("in", self.inbound), ("out", self.outbound)) if v.get())
+        lease = self.lease.get().strip()
+        if not (lease.isascii() and lease.isdigit() and len(lease) <= 3):
+            self.status.set("Enter a lease from 5 to 300 seconds.")
+            return
+        self.pending = True
+        self._set_inputs("disabled")
+        self.build.configure(state="disabled")
+        self.status.set("Compiling the local snapshot. No download or firewall access.")
+        def worker():
+            try:
+                result = make_policy_draft(store, staged_codes=countries, local_list=local, essential_text=text,
+                                           directions=directions, lease_seconds=int(lease))
+                self.ready.put((result, None))
+            except (ListError, OSError) as exc:
+                self.ready.put((None, str(exc)))
+            except Exception as exc:
+                self.ready.put((None, f"Unexpected draft error ({type(exc).__name__})."))
+        Thread(target=worker, daemon=True, name="sentinel-policy-draft").start()
+        self.poll_id = self.window.after(50, self._poll)
+
+    def _poll(self):
+        self.poll_id = None
+        try:
+            self.result, error = self.ready.get_nowait()
+        except Empty:
+            self.poll_id = self.window.after(50, self._poll)
+            return
+        self.pending = False
+        if error is not None:
+            self.reset()
+            self.status.set(f"Draft refused. {error}")
+        else:
+            self._output(self.result.summary())
+            self.status.set("Review and save the exact snapshot. It remains inactive.")
+            self.edit.configure(state="normal")
+            self.save.configure(state="normal")
+
+    def reset(self):
+        if self.pending:
+            return
+        self.result = None
+        self._output("")
+        self.status.set("Edit the draft inputs and rebuild.")
+        self._set_inputs("normal")
+        self.build.configure(state="normal")
+        self.edit.configure(state="disabled")
+        self.save.configure(state="disabled")
+
+    def export(self):
+        if self.pending or self.result is None:
+            return
+        path = filedialog.asksaveasfilename(
+            parent=self.window, defaultextension=".json", initialfile="nyx-sentinel-policy-draft.json",
+            filetypes=[("Policy draft", "*.json")])
+        if path:
+            try:
+                self.result.save_new(Path(path))
+                self.status.set("Draft saved locally. No firewall changes.")
+            except FileExistsError:
+                self.status.set("Choose a new filename. The existing file was not replaced.")
+            except (ListError, OSError) as exc:
+                self.status.set(f"Could not save draft. {exc}")
+
+    def close(self):
+        if self.poll_id is not None:
+            self.window.after_cancel(self.poll_id)
+        self.window.destroy()
 
 def launch(*, review_endpoint=None):
     root = tk.Tk()
