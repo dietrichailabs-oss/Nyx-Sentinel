@@ -11,6 +11,7 @@ from threading import Thread
 from importlib.resources import files
 import sys
 import tkinter as tk
+from unicodedata import combining, normalize
 from tkinter import filedialog, messagebox, simpledialog, ttk
 from .countries_data import COUNTRIES
 from .country import CountryError, CountryStore, CountryFeed
@@ -35,6 +36,25 @@ NAV = (("Overview", "overview"), ("Connections", "connections"),
        ("Country blocking", "countries"), ("IP blocklists", "lists"),
        ("History & privacy", "history"),
        ("About & safety", "about"))
+
+
+def _country_search_key(value: str) -> str:
+    return ' '.join(''.join(c for c in normalize('NFKD', value.casefold())
+                           if not combining(c)).split())
+
+
+def country_matches(query: str) -> tuple[str, ...]:
+    """Find offline country names, with exact ISO codes taking priority."""
+    key = _country_search_key(query)
+    code = key.upper()
+    if code in COUNTRIES:
+        return (code,)
+    return tuple(code for code, name in COUNTRIES.items()
+                 if not key or key in _country_search_key(name) or code.lower().startswith(key))
+
+
+def _country_label(code: str) -> str:
+    return f'{COUNTRIES[code]}  ({code})'
 
 
 class Dashboard:
@@ -145,6 +165,7 @@ class Dashboard:
         self.country_preview = None
         self.country_status = None
         self.download_button = None
+        self.stage_country_button = None
         self.review_button = None
 
         # Header blends into the real Windows titlebar via DWM caption colors.
@@ -319,18 +340,24 @@ class Dashboard:
         self._tk_label(left, "Select a country", size=15, bold=True).pack(anchor="w")
         self._tk_label(left, "ISO 3166-1 countries • no account needed", size=9,
                        color="muted").pack(anchor="w", pady=(3, 14))
-        display = [f"{name}  ({code})" for code, name in COUNTRIES.items()]
-        self._country_names = {f"{name}  ({code})": code for code, name in COUNTRIES.items()}
-        selected = next((name for name, code in self._country_names.items() if code == self.current_country), display[0])
-        combo = ttk.Combobox(left, values=display, state="readonly", width=40,
-                             style="Sentinel.TCombobox", font=("Segoe UI", 11))
-        combo.set(selected)
+        self._country_names = {_country_label(code): code for code in COUNTRIES}
+        self.country_query = tk.StringVar(master=left, value=_country_label(self.current_country))
+        combo = ttk.Combobox(left, values=tuple(self._country_names), textvariable=self.country_query,
+                             width=40, style="Sentinel.TCombobox", font=("Segoe UI", 11))
         combo.pack(fill="x", ipady=6)
+        combo.bind("<FocusIn>", self._focus_country_choice, add="+")
         combo.bind("<<ComboboxSelected>>", lambda _: self._select_country(combo.get()))
+        combo.bind("<Return>", self._commit_country_query)
+        combo.bind("<Escape>", self._restore_country_choice)
         self.country_choice = combo
+        self.country_search_hint = self._tk_label(left, "", size=9, color="muted")
+        self.country_search_hint.pack(anchor="w", pady=(5, 0))
+        self.country_query.trace_add("write", self._filter_country_choices)
         self.download_button = self._button(left, "Download / refresh country data", self._download_country, primary=True)
         self.download_button.pack(fill="x", pady=(15, 9))
-        self._button(left, "Stage this country for blocking", self._stage_country).pack(fill="x")
+        self.stage_country_button = self._button(left, "Stage this country for blocking", self._stage_country)
+        self.stage_country_button.pack(fill="x")
+        self._filter_country_choices()
         self._tk_label(left, "Staging records your desired policy only. It DOES NOT block traffic.",
                        size=9, color="warning", wraplength=355, justify="left").pack(anchor="w", pady=(12, 0))
         self._tk_label(left, "VALIDATED COUNTRY DATA", size=8, color="muted", bold=True).pack(
@@ -364,16 +391,73 @@ class Dashboard:
                        size=9, color="muted", justify="left", wraplength=370).pack(
             anchor="w", pady=(15, 2))
 
+    def _focus_country_choice(self, _event):
+        choice = self.country_choice
+        if self._country_is_selected():
+            choice.after_idle(lambda: choice.selection_range(0, "end")
+                              if choice.winfo_exists() and choice.focus_get() == choice
+                              and self._country_is_selected() else None)
+
+    def _country_is_selected(self):
+        choice = self.country_choice
+        return bool(choice and choice.winfo_exists() and self.country_query.get() == _country_label(self.current_country))
+
+    def _sync_country_actions(self):
+        selected = self._country_is_selected()
+        if self.download_button and self.download_button.winfo_exists():
+            self.download_button.configure(state="normal" if selected and not self.download_busy else "disabled")
+        if self.stage_country_button and self.stage_country_button.winfo_exists():
+            self.stage_country_button.configure(state="normal" if selected else "disabled")
+
+    def _filter_country_choices(self, *_):
+        if not self.country_choice or not self.country_choice.winfo_exists():
+            return
+        if self._country_is_selected():
+            labels = tuple(self._country_names)
+            hint = "Type a country name or ISO code to search."
+        else:
+            labels = tuple(_country_label(code) for code in country_matches(self.country_query.get()))
+            count = len(labels)
+            if count == 0:
+                hint = "No matching countries."
+            elif count == 1:
+                hint = "1 match. Press Enter or use the dropdown."
+            else:
+                hint = f"{count} matches. Choose one from the dropdown."
+        self.country_choice.configure(values=labels)
+        self.country_search_hint.configure(text=hint)
+        self._sync_country_actions()
+        self._refresh_country_preview()
+
+    def _commit_country_query(self, _event=None):
+        value = self.country_choice.get()
+        if value in self._country_names:
+            self._select_country(value)
+        else:
+            matches = country_matches(value)
+            if len(matches) == 1:
+                self._select_country(_country_label(matches[0]))
+        return "break"
+
+    def _restore_country_choice(self, _event=None):
+        self.country_query.set(_country_label(self.current_country))
+        return "break"
+
     def _select_country(self, selected: str):
         code = self._country_names.get(selected)
         if code:
             self.current_country = code
-            self._refresh_country_preview()
+            self.country_query.set(_country_label(code))
 
     def _refresh_country_preview(self):
         if not self.country_preview or not self.country_preview.winfo_exists():
             return
         try:
+            if not self._country_is_selected():
+                self.country_preview.configure(text="Choose a country to preview its local data.")
+                if self.country_status and self.country_status.winfo_exists():
+                    self.country_status.configure(text=self.download_message)
+                return
             feed = self.country_store.get(self.current_country)
             report = (f"{feed.name} ({feed.code})\n"
                       f"IPv4: {len(feed.ipv4):,} prefixes\n"
@@ -396,7 +480,7 @@ class Dashboard:
         self.stat_countries.set(str(len(self.staged)))
 
     def _download_country(self):
-        if self.download_busy:
+        if self.download_busy or not self._country_is_selected():
             return
         code = self.current_country
         self.download_busy = True
@@ -425,8 +509,7 @@ class Dashboard:
                                              "No firewall rule was changed.")
                     if code in self.staged:
                         self.country_indexes[code] = feed.index()
-                if self.download_button and self.download_button.winfo_exists():
-                    self.download_button.configure(state="normal")
+                self._sync_country_actions()
                 self._refresh_country_preview()
         except Empty:
             pass
@@ -444,6 +527,8 @@ class Dashboard:
         self.country_indexes = self.country_store.load_indexes(self.staged)
 
     def _stage_country(self):
+        if not self._country_is_selected():
+            return
         code = self.current_country
         try:
             if code in self.staged:
