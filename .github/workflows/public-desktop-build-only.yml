@@ -1,0 +1,105 @@
+name: Sentinel public-source desktop build only
+on:
+  push:
+    branches: [engineering/country-search-convergence]
+    paths:
+      - '.github/workflows/public-desktop-build-only.yml'
+      - 'packaging/windows/**'
+      - 'nyx_sentinel/**'
+permissions:
+  contents: read
+jobs:
+  public-desktop-compile:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push'
+    runs-on: windows-2022
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Install existing public CI build dependency pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m venv "$env:RUNNER_TEMP/sentinel-public-build-venv"
+          if ($LASTEXITCODE) { throw 'venv failed' }
+          $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
+          & $py -m pip install --only-binary=:all: pyinstaller==6.11.1 pyinstaller-hooks-contrib==2024.10 psutil==6.1.1 altgraph==0.17.4 packaging==24.2 pefile==2023.2.7 pywin32-ctypes==0.2.3 setuptools==75.6.0
+          if ($LASTEXITCODE) { throw 'dependency installation failed' }
+          & $py -m pip check
+          if ($LASTEXITCODE) { throw 'dependency consistency check failed' }
+      - name: Compile only the existing monitor desktop allowlist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/engineering/country-search-convergence') { throw 'unexpected execution environment' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'source identity mismatch' }
+          $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
+          $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
+          & $py -I packaging/windows/build_preview.py $stage --stage-only
+          if ($LASTEXITCODE) { throw 'stage failed' }
+          & $py -I -m PyInstaller --clean --noconfirm --distpath "$stage/bundle" --workpath "$stage/work" "$stage/desktop.spec"
+          if ($LASTEXITCODE) { throw 'freeze failed' }
+      - name: Inspect PE architecture, manifest and import inventory without launching
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
+          $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
+          $inspect = @'
+          import hashlib, json, runpy, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          import pefile
+          root = Path(sys.argv[1])
+          helper = runpy.run_path("packaging/windows/build_preview.py")
+          files = helper["inventory"](root)
+          exe = root / "NyxSentinelPreview.exe"
+          helper["verify_x64_pe"](exe)
+          assert [p for p in files if p.lower().endswith(".exe")] == [exe.name]
+          assert not any(p.lower().endswith((".sys", ".ps1", ".bat", ".cmd", ".msi")) for p in files)
+          forbidden = ("wfp", "nft", "status_service", "status_provision", "approved-plan", "outbound_helper")
+          assert not any(any(s in Path(p).name.lower() for s in forbidden) for p in files)
+          imports = {}
+          manifest_levels = []
+          for name in files:
+              if not name.lower().endswith((".exe", ".dll", ".pyd")):
+                  continue
+              pe = pefile.PE(str(root / name), fast_load=True)
+              try:
+                  assert pe.FILE_HEADER.Machine == 0x8664 and pe.OPTIONAL_HEADER.Magic == 0x20b, name
+                  pe.parse_data_directories(directories=[1, 2, 13])
+                  imports[name] = sorted({entry.dll.decode("ascii").lower()
+                      for key in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT")
+                      for entry in getattr(pe, key, [])})
+                  if name == exe.name:
+                      for resource in pe.DIRECTORY_ENTRY_RESOURCE.entries:
+                          if resource.id != 24:
+                              continue
+                          for identifier in resource.directory.entries:
+                              for lang in identifier.directory.entries:
+                                  d = lang.data.struct
+                                  xml = ET.fromstring(pe.get_data(d.OffsetToData, d.Size).rstrip(b"\0"))
+                                  manifest_levels.extend((e.get("level"), e.get("uiAccess"))
+                                      for e in xml.iter() if e.tag.split("}")[-1] == "requestedExecutionLevel")
+              finally:
+                  pe.close()
+          assert manifest_levels == [("asInvoker", "false")], manifest_levels
+          assert imports
+          bundled = {Path(p).name.lower() for p in imports}
+          external = sorted({dll for names in imports.values() for dll in names} - bundled)
+          assert helper["inventory"](root) == files
+          print(json.dumps({"mode": "PUBLIC_SOURCE_COMPILE_ONLY",
+                            "payload_files": len(files), "pe_files": len(imports),
+                            "manifest": manifest_levels, "exe_sha256": files[exe.name],
+                            "inventory_sha256": hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
+                            "external_import_names": external,
+                            "external_loader_resolution": "NOT RUN",
+                            "product_execution": "NOT RUN", "distribution": "BLOCKED",
+                            "artifact_upload": "NOT REQUESTED"}, sort_keys=True))
+          '@
+          & $py -I -c $inspect "$stage/bundle/NyxSentinelPreview"
+          if ($LASTEXITCODE) { throw 'static inspection failed' }
