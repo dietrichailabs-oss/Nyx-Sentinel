@@ -194,3 +194,92 @@ jobs:
           '@
           & $py -I -c $inspect "$stage/bundle/NyxSentinelPreview"
           if ($LASTEXITCODE) { throw 'static inspection failed' }
+
+      - name: Probe external Windows system imports without launching Sentinel
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/engineering/country-search-convergence' -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel') { throw 'Unexpected execution environment' }
+          $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
+          $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
+          $probe = @'
+          import ctypes as c
+          from ctypes import wintypes as w
+          import json, runpy, sys
+          from pathlib import Path
+          import pefile
+          root = Path(sys.argv[1])
+          helper = runpy.run_path("packaging/windows/build_preview.py")
+          before = helper["inventory"](root)
+          pe_names = [p for p in before if p.lower().endswith((".exe", ".dll", ".pyd"))]
+          bundled = {Path(p).name.lower() for p in pe_names}
+          imports = {}
+          for name in pe_names:
+              pe = pefile.PE(str(root / name), fast_load=True)
+              try:
+                  pe.parse_data_directories(directories=[1, 13])
+                  for table in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT"):
+                      for entry in getattr(pe, table, []):
+                          dll = entry.dll.decode("ascii").lower()
+                          if dll not in bundled:
+                              symbols = imports.setdefault(dll, set())
+                              for item in entry.imports:
+                                  symbols.add(item.name if item.name is not None else item.ordinal)
+              finally:
+                  pe.close()
+          # Exact previously observed public system-only import names. Refuse any
+          # new name before passing it to the OS loader. No package DLL is loaded.
+          allowed = set("advapi32.dll api-ms-win-core-path-l1-1-0.dll bcrypt.dll comctl32.dll comdlg32.dll crypt32.dll gdi32.dll imm32.dll iphlpapi.dll kernel32.dll netapi32.dll ole32.dll oleaut32.dll pdh.dll powrprof.dll psapi.dll rpcrt4.dll shell32.dll user32.dll userenv.dll version.dll winspool.drv ws2_32.dll".split())
+          if set(imports) != allowed:
+              raise RuntimeError("external system import set changed; review required")
+          k = c.WinDLL("kernel32", use_last_error=True)
+          k.GetSystemDirectoryW.argtypes = [w.LPWSTR, w.UINT]
+          k.GetSystemDirectoryW.restype = w.UINT
+          k.LoadLibraryExW.argtypes = [w.LPCWSTR, w.HANDLE, w.DWORD]
+          k.LoadLibraryExW.restype = w.HMODULE
+          k.GetModuleFileNameW.argtypes = [w.HMODULE, w.LPWSTR, w.DWORD]
+          k.GetModuleFileNameW.restype = w.DWORD
+          k.GetProcAddress.argtypes = [w.HMODULE, c.c_void_p]
+          k.GetProcAddress.restype = c.c_void_p
+          k.FreeLibrary.argtypes = [w.HMODULE]
+          k.FreeLibrary.restype = w.BOOL
+          buf = c.create_unicode_buffer(32768)
+          n = k.GetSystemDirectoryW(buf, len(buf))
+          assert 0 < n < len(buf)
+          system = Path(buf.value).resolve()
+          sxs = (system.parent / "WinSxS").resolve()
+          results = {}
+          for dll, symbols in sorted(imports.items()):
+              handle = k.LoadLibraryExW(dll, None, 0x800)
+              if not handle:
+                  results[dll] = {"status":"LOAD_REFUSED", "winerror":c.get_last_error()}
+                  continue
+              try:
+                  n = k.GetModuleFileNameW(handle, buf, len(buf))
+                  if not 0 < n < len(buf):
+                      raise RuntimeError("system module path readback refused")
+                  path = Path(buf.value).resolve()
+                  origin = "System32" if path.is_relative_to(system) else "WinSxS" if path.is_relative_to(sxs) else "UNEXPECTED"
+                  missing = []
+                  if origin != "UNEXPECTED":
+                      for symbol in sorted(symbols, key=lambda x: (isinstance(x, int), x)):
+                          ptr = c.c_void_p(symbol) if isinstance(symbol, int) else c.cast(c.c_char_p(symbol), c.c_void_p)
+                          if not k.GetProcAddress(handle, ptr):
+                              missing.append("#" + str(symbol) if isinstance(symbol, int) else symbol.decode("ascii"))
+                  results[dll] = {"status":"PASS" if origin != "UNEXPECTED" and not missing else "REFUSED",
+                                  "origin":origin, "host_module":path.name if origin != "UNEXPECTED" else None,
+                                  "symbols_checked":len(symbols) if origin != "UNEXPECTED" else 0,
+                                  "missing_symbols":missing}
+              finally:
+                  if not k.FreeLibrary(handle):
+                      raise RuntimeError("system module release refused")
+          assert helper["inventory"](root) == before
+          ok = all(r["status"] == "PASS" for r in results.values())
+          print("SYSTEM_IMPORT_PROBE=" + json.dumps({"status":"PASS" if ok else "FAIL",
+                "module_count":len(results), "symbol_count":sum(len(s) for s in imports.values()),
+                "results":results, "scope":"HOST_SYSTEM_IMPORTS_ONLY",
+                "candidate_execution":"NOT RUN", "target_compatibility":"NOT RUN", "release":"BLOCKED"}, sort_keys=True))
+          sys.exit(0 if ok else 2)
+          '@
+          & $py -I -c $probe "$stage/bundle/NyxSentinelPreview"
+          if ($LASTEXITCODE) { throw 'External system import probe refused' }
