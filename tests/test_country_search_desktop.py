@@ -53,6 +53,18 @@ class CountrySearchTests(unittest.TestCase):
             ui.country_query.set("united")
             ui._commit_country_query()
             self.assertEqual(ui.current_country, "CA")
+            # A completed background request must not re-enable actions for
+            # an uncommitted query. Inject a synthetic failure, never a request.
+            root.after_cancel(ui.queue_id)
+            ui.download_busy = True
+            ui.country_queue.put(("US", None, "synthetic offline failure"))
+            ui._queue_check()
+            self.assertFalse(ui.download_busy)
+            self.assertEqual(ui.current_country, "CA")
+            self.assertEqual(ui.download_button["state"], "disabled")
+            self.assertEqual(ui.stage_country_button["state"], "disabled")
+            store.refresh.assert_not_called()
+            store.set_staged.assert_not_called()
             ui.country_query.set("bad query xyz")
             self.assertFalse(ui.country_choice["values"])
             self.assertEqual(ui.stage_country_button["state"], "disabled")
