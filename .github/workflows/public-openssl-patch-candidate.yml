@@ -1,0 +1,196 @@
+name: Sentinel upstream OpenSSL patch candidate (build only)
+on:
+  push:
+    branches: [engineering/country-search-convergence]
+    paths:
+      - '.github/workflows/public-openssl-patch-candidate.yml'
+permissions:
+  contents: read
+jobs:
+  public-patched-desktop-compile:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - uses: actions/checkout@v4
+        with:
+          repository: python/cpython-bin-deps
+          ref: ef8a8d56d8eb5285bef39a1c6c9887f48b9b9d58
+          path: upstream-openssl
+          persist-credentials: false
+      - name: Prepare disposable CPython copy with exact upstream patch pair
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/engineering/country-search-convergence') { throw 'unexpected execution environment' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'source identity mismatch' }
+          $upstream = Join-Path $env:GITHUB_WORKSPACE 'upstream-openssl'
+          if ((git -C $upstream rev-parse HEAD) -ne 'ef8a8d56d8eb5285bef39a1c6c9887f48b9b9d58') { throw 'upstream identity mismatch' }
+          $base = python -I -c "import sys,ssl; assert sys.version_info[:3]==(3,14,10) and ssl.OPENSSL_VERSION.split()[1]=='3.5.9'; print(sys.base_prefix)"
+          if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $base -PathType Container)) { throw 'unexpected stock runtime' }
+          $copy = Join-Path $env:RUNNER_TEMP 'sentinel-patched-python'
+          if (Test-Path -LiteralPath $copy) { throw 'copy already exists' }
+          Copy-Item -LiteralPath $base -Destination $copy -Recurse
+          foreach ($name in @('libssl-3.dll','libcrypto-3.dll')) {
+            $source = Join-Path $upstream "amd64/$name"
+            $expected = git -C $upstream rev-parse "HEAD:amd64/$name"
+            if ($LASTEXITCODE) { throw 'missing upstream blob' }
+            $actual = git -C $upstream hash-object --no-filters $source
+            if ($LASTEXITCODE -or $actual -ne $expected) { throw 'upstream blob mismatch' }
+            $targets = @(Get-ChildItem -LiteralPath $copy -Filter $name -Recurse -File)
+            if ($targets.Count -ne 1) { throw 'unexpected runtime DLL inventory' }
+            Copy-Item -LiteralPath $source -Destination $targets[0].FullName -Force
+            $digest = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+            if ((Get-FileHash -LiteralPath $targets[0].FullName -Algorithm SHA256).Hash -ne $digest) { throw 'copy digest mismatch' }
+            Write-Output ("PATCH_PAIR=" + $name + ":" + $expected + ":" + $digest)
+          }
+          $probe = @'
+          import ctypes, hashlib, ssl, sys
+          from pathlib import Path
+          assert sys.version_info[:3] == (3,14,10)
+          assert ssl.OPENSSL_VERSION.split()[1] == "3.5.10"
+          assert hashlib.sha256(b"abc").hexdigest() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+          assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+          ctx.wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname="example.invalid")
+          k = ctypes.WinDLL("kernel32", use_last_error=True)
+          k.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+          k.GetModuleHandleW.restype = ctypes.c_void_p
+          k.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint]
+          k.GetModuleFileNameW.restype = ctypes.c_uint
+          root = Path(sys.base_prefix).resolve()
+          for name in ("libssl-3.dll", "libcrypto-3.dll"):
+              handle = k.GetModuleHandleW(name)
+              assert handle
+              buf = ctypes.create_unicode_buffer(32768)
+              n = k.GetModuleFileNameW(handle, buf, len(buf))
+              assert 0 < n < len(buf)
+              path = Path(buf.value).resolve()
+              assert path.is_relative_to(root) and path.name.lower() == name
+              print("PATCH_RUNTIME_LOADED=" + name + ":" + hashlib.sha256(path.read_bytes()).hexdigest())
+          print("PATCH_RUNTIME_OFFLINE_PROBE=PASS", ssl.OPENSSL_VERSION)
+          '@
+          & "$copy/python.exe" -I -c $probe
+          if ($LASTEXITCODE) { throw 'patched runtime offline probe failed' }
+          "SENTINEL_PATCH_PY=$copy/python.exe" >> $env:GITHUB_ENV
+      - name: Install exact public upstream build dependency pins
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          & $env:SENTINEL_PATCH_PY -I -c "import sys,ssl; print('Python='+sys.version.split()[0]); print('OpenSSL='+ssl.OPENSSL_VERSION); sys.exit(0 if sys.version_info[:3]==(3,14,10) and ssl.OPENSSL_VERSION.split()[1]=='3.5.10' else 2)"
+          if ($LASTEXITCODE) { throw 'runtime pin mismatch' }
+          & $env:SENTINEL_PATCH_PY -m venv "$env:RUNNER_TEMP/sentinel-public-build-venv"
+          if ($LASTEXITCODE) { throw 'venv failed' }
+          $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
+          $deps = @('pyinstaller==6.22.3','pyinstaller-hooks-contrib==2026.10','psutil==7.2.2','altgraph==0.17.4','packaging==24.2','pefile==2023.2.7','pywin32-ctypes==0.2.3','setuptools==75.6.0')
+          $wheels = "$env:RUNNER_TEMP/sentinel-public-build-wheels"
+          & $py -m pip --isolated download --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest $wheels @deps
+          if ($LASTEXITCODE) { throw 'wheel download failed' }
+          Get-ChildItem $wheels -File | Sort-Object Name | ForEach-Object { Write-Output ("WHEEL_SHA256=" + $_.Name + ":" + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) }
+          & $py -m pip --isolated install --no-index --no-deps --find-links $wheels @deps
+          if ($LASTEXITCODE) { throw 'dependency installation failed' }
+          & $py -m pip check
+          if ($LASTEXITCODE) { throw 'dependency consistency check failed' }
+      - name: Compile only the existing monitor desktop allowlist
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/engineering/country-search-convergence') { throw 'unexpected execution environment' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'source identity mismatch' }
+          $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
+          $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
+          & $py -I packaging/windows/build_preview.py $stage --stage-only
+          if ($LASTEXITCODE) { throw 'stage failed' }
+          Push-Location $stage
+          try {
+            & $py -I -m PyInstaller --clean --noconfirm --distpath "$stage/bundle" --workpath "$stage/work" "$stage/desktop.spec"
+            if ($LASTEXITCODE) { throw 'freeze failed' }
+          } finally { Pop-Location }
+      - name: Inspect PE architecture, manifest and import inventory without launching
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
+          $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
+          $inspect = @'
+          import hashlib, json, runpy, sys, xml.etree.ElementTree as ET
+          from pathlib import Path
+          import pefile
+          from PyInstaller.archive.readers import CArchiveReader
+          import ssl
+          root = Path(sys.argv[1])
+          helper = runpy.run_path("packaging/windows/build_preview.py")
+          files = helper["inventory"](root)
+          exe = root / "NyxSentinelPreview.exe"
+          helper["verify_x64_pe"](exe)
+          assert [p for p in files if p.lower().endswith(".exe")] == [exe.name]
+          assert not any(p.lower().endswith((".sys", ".ps1", ".bat", ".cmd", ".msi")) for p in files)
+          forbidden = ("wfp", "nft", "status_service", "status_provision", "approved-plan", "outbound_helper")
+          assert not any(any(s in Path(p).name.lower() for s in forbidden) for p in files)
+          archive = CArchiveReader(str(exe))
+          pyz = [n for n in archive.toc if n.lower().endswith(".pyz")]
+          assert len(pyz) == 1, "unexpected embedded archive"
+          modules = archive.open_embedded_archive(pyz[0]).toc
+          app_modules = {n for n in modules if n == "nyx_sentinel" or n.startswith("nyx_sentinel.")}
+          allowed = {"nyx_sentinel"} | {"nyx_sentinel." + n for n in helper["MODULES"] if n != "__init__"}
+          assert "nyx_sentinel.gui" in app_modules and app_modules <= allowed, "embedded application module allowlist refused"
+          assert ssl.OPENSSL_VERSION.split()[1] == "3.5.10"
+          base = Path(sys.base_prefix)
+          openssl = {}
+          for stem in ("libssl-3", "libcrypto-3"):
+              found = [p for p in root.rglob("*.dll") if p.name.lower().startswith(stem)]
+              assert len(found) == 1, "unexpected bundled OpenSSL inventory"
+              p = found[0]
+              sources = [q for q in (base / p.name, base / "DLLs" / p.name) if q.is_file()]
+              assert len(sources) == 1 and helper["digest"](p) == helper["digest"](sources[0]), "OpenSSL provenance mismatch"
+              openssl[p.name] = helper["digest"](p)
+          imports = {}
+          manifest_levels = []
+          for name in files:
+              if not name.lower().endswith((".exe", ".dll", ".pyd")):
+                  continue
+              pe = pefile.PE(str(root / name), fast_load=True)
+              try:
+                  assert pe.FILE_HEADER.Machine == 0x8664 and pe.OPTIONAL_HEADER.Magic == 0x20b, name
+                  pe.parse_data_directories(directories=[1, 2, 13])
+                  imports[name] = sorted({entry.dll.decode("ascii").lower()
+                      for key in ("DIRECTORY_ENTRY_IMPORT", "DIRECTORY_ENTRY_DELAY_IMPORT")
+                      for entry in getattr(pe, key, [])})
+                  if name == exe.name:
+                      for resource in pe.DIRECTORY_ENTRY_RESOURCE.entries:
+                          if resource.id != 24:
+                              continue
+                          for identifier in resource.directory.entries:
+                              for lang in identifier.directory.entries:
+                                  d = lang.data.struct
+                                  xml = ET.fromstring(pe.get_data(d.OffsetToData, d.Size).rstrip(b"\0"))
+                                  manifest_levels.extend((e.get("level"), e.get("uiAccess"))
+                                      for e in xml.iter() if e.tag.split("}")[-1] == "requestedExecutionLevel")
+              finally:
+                  pe.close()
+          assert manifest_levels == [("asInvoker", "false")], manifest_levels
+          assert imports
+          bundled = {Path(p).name.lower() for p in imports}
+          external = sorted({dll for names in imports.values() for dll in names} - bundled)
+          assert helper["inventory"](root) == files
+          print(json.dumps({"mode": "PUBLIC_PATCH_CANDIDATE_COMPILE_ONLY",
+                            "payload_files": len(files), "pe_files": len(imports),
+                            "manifest": manifest_levels, "exe_sha256": files[exe.name],
+                            "inventory_sha256": hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
+                            "external_import_names": external,
+                            "python": sys.version.split()[0], "openssl": ssl.OPENSSL_VERSION,
+                            "openssl_payload_sha256": openssl,
+                            "application_module_count": len(app_modules),
+                            "external_loader_resolution": "NOT RUN",
+                            "product_execution": "NOT RUN", "distribution": "BLOCKED",
+                            "artifact_upload": "NOT REQUESTED"}, sort_keys=True))
+          '@
+          & $py -I -c $inspect "$stage/bundle/NyxSentinelPreview"
+          if ($LASTEXITCODE) { throw 'static inspection failed' }
