@@ -19,16 +19,23 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.14.10'
           architecture: x64
-      - name: Install existing public CI build dependency pins
+      - name: Install exact public upstream build dependency pins
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          python -I -c "import sys,ssl; print('Python='+sys.version.split()[0]); print('OpenSSL='+ssl.OPENSSL_VERSION); sys.exit(0 if sys.version_info[:3]==(3,14,10) and ssl.OPENSSL_VERSION.split()[1]=='3.5.9' else 2)"
+          if ($LASTEXITCODE) { throw 'runtime pin mismatch' }
           python -m venv "$env:RUNNER_TEMP/sentinel-public-build-venv"
           if ($LASTEXITCODE) { throw 'venv failed' }
           $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
-          & $py -m pip install --only-binary=:all: pyinstaller==6.11.1 pyinstaller-hooks-contrib==2024.10 psutil==6.1.1 altgraph==0.17.4 packaging==24.2 pefile==2023.2.7 pywin32-ctypes==0.2.3 setuptools==75.6.0
+          $deps = @('pyinstaller==6.22.3','pyinstaller-hooks-contrib==2026.10','psutil==7.2.2','altgraph==0.17.4','packaging==24.2','pefile==2023.2.7','pywin32-ctypes==0.2.3','setuptools==75.6.0')
+          $wheels = "$env:RUNNER_TEMP/sentinel-public-build-wheels"
+          & $py -m pip --isolated download --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest $wheels @deps
+          if ($LASTEXITCODE) { throw 'wheel download failed' }
+          Get-ChildItem $wheels -File | Sort-Object Name | ForEach-Object { Write-Output ("WHEEL_SHA256=" + $_.Name + ":" + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) }
+          & $py -m pip --isolated install --no-index --no-deps --find-links $wheels @deps
           if ($LASTEXITCODE) { throw 'dependency installation failed' }
           & $py -m pip check
           if ($LASTEXITCODE) { throw 'dependency consistency check failed' }
@@ -42,8 +49,11 @@ jobs:
           $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
           & $py -I packaging/windows/build_preview.py $stage --stage-only
           if ($LASTEXITCODE) { throw 'stage failed' }
-          & $py -I -m PyInstaller --clean --noconfirm --distpath "$stage/bundle" --workpath "$stage/work" "$stage/desktop.spec"
-          if ($LASTEXITCODE) { throw 'freeze failed' }
+          Push-Location $stage
+          try {
+            & $py -I -m PyInstaller --clean --noconfirm --distpath "$stage/bundle" --workpath "$stage/work" "$stage/desktop.spec"
+            if ($LASTEXITCODE) { throw 'freeze failed' }
+          } finally { Pop-Location }
       - name: Inspect PE architecture, manifest and import inventory without launching
         shell: pwsh
         run: |
@@ -54,6 +64,8 @@ jobs:
           import hashlib, json, runpy, sys, xml.etree.ElementTree as ET
           from pathlib import Path
           import pefile
+          from PyInstaller.archive.readers import CArchiveReader
+          import ssl
           root = Path(sys.argv[1])
           helper = runpy.run_path("packaging/windows/build_preview.py")
           files = helper["inventory"](root)
@@ -63,6 +75,22 @@ jobs:
           assert not any(p.lower().endswith((".sys", ".ps1", ".bat", ".cmd", ".msi")) for p in files)
           forbidden = ("wfp", "nft", "status_service", "status_provision", "approved-plan", "outbound_helper")
           assert not any(any(s in Path(p).name.lower() for s in forbidden) for p in files)
+          archive = CArchiveReader(str(exe))
+          pyz = [n for n in archive.toc if n.lower().endswith(".pyz")]
+          assert len(pyz) == 1, "unexpected embedded archive"
+          modules = archive.open_embedded_archive(pyz[0]).toc
+          app_modules = {n for n in modules if n == "nyx_sentinel" or n.startswith("nyx_sentinel.")}
+          allowed = {"nyx_sentinel"} | {"nyx_sentinel." + n for n in helper["MODULES"] if n != "__init__"}
+          assert "nyx_sentinel.gui" in app_modules and app_modules <= allowed, "embedded application module allowlist refused"
+          base = Path(sys.base_prefix)
+          openssl = {}
+          for stem in ("libssl-3", "libcrypto-3"):
+              found = [p for p in root.rglob("*.dll") if p.name.lower().startswith(stem)]
+              assert len(found) == 1, "unexpected bundled OpenSSL inventory"
+              p = found[0]
+              sources = [q for q in (base / p.name, base / "DLLs" / p.name) if q.is_file()]
+              assert len(sources) == 1 and helper["digest"](p) == helper["digest"](sources[0]), "OpenSSL provenance mismatch"
+              openssl[p.name] = helper["digest"](p)
           imports = {}
           manifest_levels = []
           for name in files:
@@ -97,6 +125,9 @@ jobs:
                             "manifest": manifest_levels, "exe_sha256": files[exe.name],
                             "inventory_sha256": hashlib.sha256(json.dumps(files, sort_keys=True).encode()).hexdigest(),
                             "external_import_names": external,
+                            "python": sys.version.split()[0], "openssl": ssl.OPENSSL_VERSION,
+                            "openssl_payload_sha256": openssl,
+                            "application_module_count": len(app_modules),
                             "external_loader_resolution": "NOT RUN",
                             "product_execution": "NOT RUN", "distribution": "BLOCKED",
                             "artifact_upload": "NOT REQUESTED"}, sort_keys=True))
