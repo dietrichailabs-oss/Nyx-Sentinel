@@ -20,7 +20,7 @@ elevate, or discover that service. It does not activate staged selections.
 The engineering test drives the desktop buttons as a separate unprivileged
 user in the original disconnected topology. An independent harness checks
 denied and permitted IPv4/IPv6 traffic, drop counters, and resumed
-connectivity after Stop. Run only on an authorized disposable test host:
+connectivity after Stop and natural lease expiry. Run only on an authorized disposable test host:
 
 ```sh
 tools/linux_native_acceptance.sh --authorized-disposable-host --desktop-authenticated

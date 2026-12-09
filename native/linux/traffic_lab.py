@@ -186,7 +186,8 @@ APP_DESKTOP_CLIENT = r'''
 import os, sys, time, tkinter as tk
 from pathlib import Path
 from unittest.mock import patch
-directory, digest, count, lease = sys.argv[1:]
+directory, digest, count, lease, mode = sys.argv[1:]
+assert mode in ('cancel', 'expiry')
 assert os.geteuid() == 65534 and os.getegid() == 65534
 with open('/proc/self/status') as f:
     caps = dict(line.split(':', 1) for line in f if line.startswith(('CapEff:', 'CapPrm:')))
@@ -202,8 +203,8 @@ window = Dashboard(root, native_lab=approved)
 assert window.page == 'native'
 assert window.native_stop_button['state'] == 'disabled'
 
-def wait_for(state, text):
-    deadline = time.monotonic() + 16
+def wait_for(state, text, timeout=16):
+    deadline = time.monotonic() + timeout
     while window.native_trial.state != state:
         root.update()
         if window.native_trial.state in ('UNCONFIRMED', 'NOT_APPLIED') or time.monotonic() > deadline:
@@ -218,12 +219,13 @@ with patch('nyx_sentinel.gui.messagebox.askyesno', return_value=True):
     window.native_apply_button.invoke()
     wait_for('ACTIVE', 'Active.')
 print('CLIENT_ACTIVE_REPORTED', flush=True)
-assert sys.stdin.readline() == 'cancel\n'
-window.native_stop_button.invoke()
-wait_for('OFF_CONFIRMED', 'Off.')
+if mode == 'cancel':
+    assert sys.stdin.readline() == 'cancel\n'
+    window.native_stop_button.invoke()
+wait_for('OFF_CONFIRMED', 'Off.', int(lease) + 10 if mode == 'expiry' else 16)
 assert window.native_apply_button['state'] == 'disabled'
 window.exit()
-print('CLIENT_CANCELLED', flush=True)
+print('CLIENT_CANCELLED' if mode == 'cancel' else 'CLIENT_EXPIRY_CLEANUP_CONFIRMED', flush=True)
 '''
 
 def ready_line(child, seconds=5):
@@ -311,16 +313,16 @@ def main():
         children.append(child)
         return child
     def auth_client(directory, plan, mode, uid=65534):
-        desktop = args.desktop_authenticated and mode == 'cancel'
+        desktop = args.desktop_authenticated and mode in ('cancel', 'expiry')
         source = APP_DESKTOP_CLIENT if desktop else APP_AUTH_CLIENT if mode == 'cancel' else AUTH_CLIENT
         command = [sys.executable, '-I', '-B', '-u', '-c', source, str(directory),
                    plan.digest, str(plan.prefix_count), str(plan.lease_seconds)]
         if desktop:
-            command = ['/usr/bin/xvfb-run', '-a', *command]
+            command = ['/usr/bin/xvfb-run', '-a', *command, mode]
             readable = directory / 'desktop-plan.json'
             readable.write_bytes(encode_plan(plan))
             readable.chmod(0o644)
-        if mode == 'cancel':
+        if mode == 'cancel' or desktop:
             # Root-owned read-only source beneath the protected lab directory;
             # never depend on the runner home directory being accessible.
             target = directory / 'client-source' / 'nyx_sentinel'
@@ -440,7 +442,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix='nyx-traffic-') as d:
             trials = (() if args.baseline_only else
                       ((args.crash_lease, None),) if args.crash_lease else
-                      (('in', 'cancel'), ('out', 'cancel')) if args.desktop_authenticated else
+                      (('in', 'cancel'), ('out', 'cancel'), ('in', 'expiry')) if args.desktop_authenticated else
                       (('in', 'cancel'), ('out', 'disconnect')) if scale_raw is not None else
                       (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal'),
                        ('out', 'supervisor-kill'), ('in', 'expiry'),
@@ -519,7 +521,9 @@ def main():
                             raise RuntimeError(f'{direction}-{mode}: native refusal unconfirmed: {out} {err}')
                         results.append({'test': f'{label}-auth-{mode}', 'result': 'PASS'})
                         print(f'{label}-auth-{mode} PASS', flush=True)
-                    client = auth_client(directory, plan, 'signal' if client_mode in ('supervisor-kill', 'expiry', 'network-change') else client_mode)
+                    raw_signal = client_mode in ('supervisor-kill', 'expiry', 'network-change')
+                    desktop_expiry = args.desktop_authenticated and client_mode == 'expiry'
+                    client = auth_client(directory, plan, 'signal' if raw_signal and not desktop_expiry else client_mode)
                 else:
                     trial = spawn(a, sys.executable, '-u', str(ROOT / 'native/linux/lab_trial.py'), str(path),
                                   '--approve-digest', plan.digest, '--isolated-lab')
@@ -687,10 +691,13 @@ def main():
                         out, err = trial.communicate(timeout=max(0.1, ready_time + 45 - time.monotonic()))
                         if time.monotonic() < launch_time + plan.lease_seconds:
                             raise RuntimeError('native service closed before approved lease elapsed')
-                        if client.poll() is not None or trial.returncode or err or out != 'AUTH_NATIVE_CLEANUP_CONFIRMED; independent traffic proof required\n':
+                        if ((not desktop_expiry and client.poll() is not None) or trial.returncode or err
+                                or out != 'AUTH_NATIVE_CLEANUP_CONFIRMED; independent traffic proof required\n'):
                             raise RuntimeError('natural expiry cleanup not confirmed: ' + out + err)
-                        client_out, client_err = client.communicate(input='signal\n', timeout=5)
-                        if client.returncode or client_err or client_out != 'CLIENT_SERVICE_STOPPED\n':
+                        client_out, client_err = client.communicate(input=None if desktop_expiry else 'signal\n', timeout=5)
+                        expected_terminal = ('CLIENT_EXPIRY_CLEANUP_CONFIRMED\n' if desktop_expiry
+                                             else 'CLIENT_SERVICE_STOPPED\n')
+                        if client.returncode or client_err or client_out != expected_terminal:
                             raise RuntimeError('client did not observe natural expiry closure')
                         results.append({'test': label + '-idle-client-closed-at-approved-lease', 'result': 'PASS'})
                         print(label + '-idle-client-closed-at-approved-lease PASS', flush=True)
