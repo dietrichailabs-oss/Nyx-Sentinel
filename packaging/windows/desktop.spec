@@ -8,7 +8,8 @@ excluded = ['nyx_sentinel.__main__',
             'nyx_sentinel.service_admission',
             'nyx_sentinel.windows_review', 'nyx_sentinel.lifecycle_sim',
             'nyx_sentinel.async_lifecycle_sim',
-            'nyx_sentinel.native_desktop', 'nyx_sentinel.native_lab_client']
+            'nyx_sentinel.native_desktop', 'nyx_sentinel.native_lab_client',
+            'nyx_sentinel.windows_country_lab']
 a = Analysis([str(root / 'desktop_entry.py')], pathex=[str(root)],
              binaries=[], datas=[(str(assets / f), 'nyx_sentinel/assets') for f in
              ('sentinel_banner.png', 'sentinel_icon.ico', 'sentinel_icon.png')],

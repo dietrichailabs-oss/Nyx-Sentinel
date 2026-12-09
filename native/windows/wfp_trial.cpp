@@ -28,6 +28,8 @@ struct Prefix {
 struct Rule {
     bool inbound; Prefix prefix; GUID key{}; UINT64 id = 0;
     std::vector<Prefix> additional{};
+    const FWP_BYTE_BLOB* app_id = nullptr; // Only the opt-in country test path.
+    size_t condition_size() const { return size() + (app_id == nullptr ? 0u : 1u); }
     size_t size() const { return 1 + additional.size(); }
     const Prefix& at(size_t i) const { return i == 0 ? prefix : additional.at(i-1); }
 };
@@ -153,6 +155,13 @@ static bool condition_matches(const FWPM_FILTER_CONDITION0& condition, const Pre
         value.v6AddrMask->prefixLength == p.length &&
         std::memcmp(value.v6AddrMask->addr, p.bytes.data(), 16) == 0;
 }
+static bool app_matches(const FWPM_FILTER_CONDITION0& condition, const FWP_BYTE_BLOB& app) {
+    const auto& value = condition.conditionValue;
+    return IsEqualGUID(condition.fieldKey, FWPM_CONDITION_ALE_APP_ID) &&
+        condition.matchType == FWP_MATCH_EQUAL && value.type == FWP_BYTE_BLOB_TYPE &&
+        value.byteBlob && value.byteBlob->data && value.byteBlob->size == app.size &&
+        std::memcmp(value.byteBlob->data, app.data, app.size) == 0;
+}
 static void verify_known_objects(HANDLE engine, const GUID& sublayer, const std::vector<Rule>& rules) {
     FWPM_SUBLAYER0* raw_layer = nullptr;
     DWORD result = FwpmSubLayerGetByKey0(engine, &sublayer, &raw_layer);
@@ -170,15 +179,21 @@ static void verify_known_objects(HANDLE engine, const GUID& sublayer, const std:
             !IsEqualGUID(filter->subLayerKey, sublayer) || !IsEqualGUID(filter->layerKey, rule_layer(rule)) ||
             filter->flags != 0 || filter->providerKey || filter->providerData.size != 0 ||
             filter->rawContext != 0 || filter->action.type != FWP_ACTION_BLOCK ||
-            filter->numFilterConditions != rule.size() || !filter->filterCondition)
+            filter->numFilterConditions != rule.condition_size() || !filter->filterCondition)
             throw std::runtime_error("filter readback mismatch");
         // WFP may return conditions in a different order. Require a bijection,
-        // never merely a matching count. All conditions have the same field.
+        // never merely a matching count. Scoped trials also require the exact app ID.
         std::vector<bool> matched(rule.size(), false);
-        for (size_t i = 0; i < rule.size(); ++i) {
+        bool app_seen = false;
+        for (size_t i = 0; i < rule.condition_size(); ++i) {
+            const auto& condition = filter->filterCondition[i];
+            if (rule.app_id && !app_seen && app_matches(condition, *rule.app_id)) {
+                app_seen = true;
+                continue;
+            }
             bool found = false;
             for (size_t j = 0; j < rule.size(); ++j) {
-                if (!matched[j] && condition_matches(filter->filterCondition[i], rule.at(j))) {
+                if (!matched[j] && condition_matches(condition, rule.at(j))) {
                     matched[j] = true;
                     found = true;
                     break;
@@ -186,6 +201,7 @@ static void verify_known_objects(HANDLE engine, const GUID& sublayer, const std:
             }
             if (!found) throw std::runtime_error("exact condition readback mismatch");
         }
+        if (rule.app_id && !app_seen) throw std::runtime_error("scoped app readback missing");
     }
 }
 static void observe(const GUID& sublayer, const std::vector<Rule>& rules, bool absent) {
@@ -206,7 +222,7 @@ static void observe(const GUID& sublayer, const std::vector<Rule>& rules, bool a
 template<class Visitor>
 static void with_rule_filter(const GUID& sublayer, const Rule& rule, Visitor visit) {
     FWPM_FILTER0 filter{};
-    std::vector<FWPM_FILTER_CONDITION0> conditions(rule.size());
+    std::vector<FWPM_FILTER_CONDITION0> conditions(rule.condition_size());
     std::vector<FWP_V4_ADDR_AND_MASK> v4(rule.size());
     std::vector<FWP_V6_ADDR_AND_MASK> v6(rule.size());
     wchar_t title[] = L"Nyx Sentinel isolated trial block";
@@ -216,7 +232,7 @@ static void with_rule_filter(const GUID& sublayer, const Rule& rule, Visitor vis
     filter.subLayerKey = sublayer;
     filter.action.type = FWP_ACTION_BLOCK;
     filter.weight.type = FWP_EMPTY;
-    filter.numFilterConditions = static_cast<UINT32>(rule.size());
+    filter.numFilterConditions = static_cast<UINT32>(rule.condition_size());
     filter.filterCondition = conditions.data();
     for (size_t i = 0; i < rule.size(); ++i) {
         auto& condition = conditions[i];
@@ -235,6 +251,13 @@ static void with_rule_filter(const GUID& sublayer, const Rule& rule, Visitor vis
             condition.conditionValue.v6AddrMask = &v6[i];
         }
     }
+    if (rule.app_id) {
+        auto& app = conditions.back(); // Keep every remote-address condition contiguous.
+        app.fieldKey = FWPM_CONDITION_ALE_APP_ID;
+        app.matchType = FWP_MATCH_EQUAL;
+        app.conditionValue.type = FWP_BYTE_BLOB_TYPE;
+        app.conditionValue.byteBlob = const_cast<FWP_BYTE_BLOB*>(rule.app_id);
+    }
     // No permit, callout, boot-time, persistent, or clear-action-right flags.
     visit(filter);
 }
@@ -245,28 +268,53 @@ static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
         if (!rule.id) throw std::runtime_error("invalid returned filter ID");
     });
 }
-int main(int argc, char** argv) {
+static std::unique_ptr<FWP_BYTE_BLOB, WfpFree> approved_app_id(const wchar_t* path) {
+    // Always require a dedicated lab app, never a browser, shell, or service.
+    const std::wstring name(path);
+    const size_t slash = name.find_last_of(L"\\");
+    if (name.size() < 4 || name.size() >= MAX_PATH || name[1] != L':' ||
+        name[2] != L'\\' || slash == std::wstring::npos ||
+        name.find_first_of(L"/*?") != std::wstring::npos ||
+        _wcsicmp(name.c_str() + slash + 1, L"nyx-sentinel-country-test-peer.exe") != 0)
+        throw std::runtime_error("dedicated absolute test app required");
+    auto attrs = GetFileAttributesW(path);
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)))
+        throw std::runtime_error("expected ordinary test app file");
+    FWP_BYTE_BLOB* raw = nullptr;
+    auto result = FwpmGetAppIdFromFileName0(path, &raw);
+    std::unique_ptr<FWP_BYTE_BLOB, WfpFree> app(raw);
+    check(result, "resolve scoped test app");
+    if (!app || !app->data || app->size == 0 || app->size > 8192)
+        throw std::runtime_error("invalid scoped app identity");
+    return app;
+}
+int wmain(int argc, wchar_t** argv) {
     try {
-        if ((argc != 2 && argc != 3) || std::string(argv[1]) != "--isolated-lab")
+        if ((argc != 2 && argc != 3 && argc != 4) || std::wstring(argv[1]) != L"--isolated-lab")
             throw std::runtime_error("manual isolated-lab confirmation required");
-        // Explicit experimental comparison only. Normal admission, 4096
-        // total address conditions and lease caps remain identical.
-        unsigned group_size = 1;
-        const bool probe = argc == 3;
-        if (probe) {
-            const std::string mode(argv[2]);
-            if (mode == "--grouping-probe=32") group_size = 32;
-            else if (mode != "--grouping-probe=1")
+        const bool country = argc == 4 && std::wstring(argv[2]) == L"--country-app-probe";
+        if (argc == 4 && !country) throw std::runtime_error("unknown scoped trial mode");
+        unsigned group_size = country ? 32u : 1u;
+        const bool probe = argc >= 3;
+        if (argc == 3) {
+            const std::wstring mode(argv[2]);
+            if (mode == L"--grouping-probe=32") group_size = 32;
+            else if (mode != L"--grouping-probe=1")
                 throw std::runtime_error("invalid grouping experiment");
         }
-        // Read from a trusted local administrator's reviewed plan; never from GUI IPC.
+        // Only the independent app-scoped experiment has a larger address
+        // budget. Never accept its stream on an unscoped filter path.
         std::string magic, dir, text, extra;
         unsigned lease = 0, count = 0;
-        if (!(std::cin >> magic >> lease >> count) || magic != "NYX_SENTINEL_LAB_V2" ||
-            lease < 5 || lease > 300 || count < 1 || count > 4096)
+        if (!(std::cin >> magic >> lease >> count) ||
+            magic != (country ? "NYX_SENTINEL_COUNTRY_APP_V1" : "NYX_SENTINEL_LAB_V2") ||
+            lease < 5 || lease > (country ? 60u : 300u) || count < 1 ||
+            count > (country ? 65536u : 4096u))
             throw std::runtime_error("invalid bounded trial header");
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2,2), &wsa) != 0) throw std::runtime_error("WSAStartup");
+        std::unique_ptr<FWP_BYTE_BLOB, WfpFree> app;
+        if (country) app = approved_app_id(argv[3]);
         std::vector<Rule> rules;
         std::set<std::pair<std::string,std::string>> seen;
         for (unsigned i = 0; i < count; ++i) {
@@ -278,8 +326,10 @@ int main(int argc, char** argv) {
             if (probe && !rules.empty() && rules.back().inbound == inbound &&
                 rules.back().prefix.family == p.family && rules.back().size() < group_size)
                 rules.back().additional.push_back(p);
-            else
+            else {
                 rules.push_back({inbound, p});
+                rules.back().app_id = app.get();
+            }
         }
         if (std::cin >> extra) throw std::runtime_error("trailing plan data");
         size_t condition_count = 0;
@@ -316,9 +366,13 @@ int main(int argc, char** argv) {
         check(FwpmSubLayerAdd0(engine.handle, &layer, nullptr), "FwpmSubLayerAdd0");
         std::set<UINT64> ids;
         for (auto& rule : rules) {
+            if (country && GetTickCount64() - install_start >= 30000)
+                throw std::runtime_error("scoped transaction install budget exhausted");
             add_rule(engine.handle, layer.subLayerKey, rule);
             if (!ids.insert(rule.id).second) throw std::runtime_error("duplicate returned filter ID");
         }
+        if (country && GetTickCount64() - install_start >= 30000)
+            throw std::runtime_error("scoped transaction exceeded install budget before commit");
         // Count verification time against the lease, rather than extending it.
         const ULONGLONG deadline = GetTickCount64() + ULONGLONG(lease) * 1000u;
         check(FwpmTransactionCommit0(engine.handle), "FwpmTransactionCommit0");
@@ -332,6 +386,7 @@ int main(int argc, char** argv) {
                       << " readback_ms=" << GetTickCount64() - committed_at
                       << " helper_private_bytes_before=" << memory_before
                       << " helper_private_bytes_active=" << private_bytes()
+                      << (country ? " scope=DEDICATED_TEST_APP" : "")
                       << " native_packet_equivalence=NOT_ESTABLISHED\n";
         }
         for (const auto& rule : rules)
@@ -372,7 +427,7 @@ int main() {
         check(FwpmEngineOpen0(nullptr, RPC_C_AUTHN_WINNT, nullptr, &session, &engine.handle), "read-only open");
         check(FwpmTransactionBegin0(engine.handle, FWPM_TXN_READ_ONLY), "read-only transaction");
         engine.transaction = true;
-        unsigned cases = 0;
+        unsigned cases = 0, scoped = 0;
         for (bool inbound : {false,true}) for (int family : {AF_INET,AF_INET6}) {
             const char* first = family == AF_INET ? "8.8.8.0/24" : "2606:4700:1000::/48";
             const char* second = family == AF_INET ? "8.8.10.0/24" : "2606:4700:1002::/48";
@@ -384,10 +439,13 @@ int main() {
             std::unique_ptr<FWPM_LAYER0,WfpFree> layer(raw);
             if (!layer || !IsEqualGUID(layer->layerKey, rule_layer(rule)) || !layer->field)
                 throw std::runtime_error("layer metadata unavailable");
-            bool remote = false;
-            for (UINT32 i=0; i<layer->numFields; ++i)
-                if (layer->field[i].fieldKey && IsEqualGUID(*layer->field[i].fieldKey, FWPM_CONDITION_IP_REMOTE_ADDRESS)) remote=true;
-            if (!remote) throw std::runtime_error("remote-address condition unavailable");
+            bool remote = false, app_field = false;
+            for (UINT32 i=0; i<layer->numFields; ++i) {
+                const GUID* field = layer->field[i].fieldKey;
+                remote |= field && IsEqualGUID(*field, FWPM_CONDITION_IP_REMOTE_ADDRESS);
+                app_field |= field && IsEqualGUID(*field, FWPM_CONDITION_ALE_APP_ID);
+            }
+            if (!remote || !app_field) throw std::runtime_error("remote-address or scope condition unavailable");
             // Enumerate an existing bounded page at this layer. Emit count only.
             FWPM_FILTER_ENUM_TEMPLATE0 query{};
             query.layerKey = rule_layer(rule);
@@ -419,18 +477,33 @@ int main() {
                 });
                 ++cases;
             }
+            UINT8 mock_identity[3]{0x4e,0x59,0x58};
+            UINT8 different_identity[3]{0x4e,0x59,0x59};
+            FWP_BYTE_BLOB app{3, mock_identity}, different_app{3, different_identity};
+            rule.app_id = &app;
+            GUID dummy{};
+            with_rule_filter(dummy, rule, [&](FWPM_FILTER0& filter) {
+                if (filter.numFilterConditions != 3 ||
+                    !condition_matches(filter.filterCondition[0], rule.prefix) ||
+                    !condition_matches(filter.filterCondition[1], extra) ||
+                    !app_matches(filter.filterCondition[2], app) ||
+                    app_matches(filter.filterCondition[2], different_app))
+                    throw std::runtime_error("in-memory app scope mismatch");
+            });
+            ++scoped;
         }
         unsigned refused=0;
         for (const char* bad : {"0.0.0.0/0","10.0.0.0/8","8.8.8.1/24","::/0","fe80::/64","2606:4700::/16"}) {
             try { check_block(parse_prefix(bad)); }
             catch (const std::runtime_error&) { ++refused; }
         }
-        if (refused!=6 || cases!=8) throw std::runtime_error("local validation coverage mismatch");
+        if (refused!=6 || cases!=8 || scoped!=4) throw std::runtime_error("local validation coverage mismatch");
         check(FwpmTransactionCommit0(engine.handle), "finish read-only transaction");
         engine.transaction=false;
         check(FwpmEngineClose0(engine.handle), "close read-only session");
         engine.handle=nullptr;
         WSACleanup();
+        std::cout << "WFP_COUNTRY_APP_READ_ONLY scoped_conditions=4 native_classification=NOT_RUN mutation=NONE\n";
         std::cout << "WFP_READ_ONLY_PASS layers=4 construction=8 refused=6 native_classification=NOT_RUN mutation=NONE\n";
         return 0;
     } catch (const std::exception& e) {

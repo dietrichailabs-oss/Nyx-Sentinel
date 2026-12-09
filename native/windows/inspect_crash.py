@@ -11,6 +11,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from nyx_sentinel.windows_country_lab import country_app_payload
 from nyx_sentinel.lab_control import load_approved_plan, wfp_probe_filter_count
 
 MAX_TRANSCRIPT = 1024 * 1024
@@ -100,7 +101,9 @@ def main():
     p.add_argument('--observer', type=Path, required=True)
     p.add_argument('--observer-sha256', required=True)
     p.add_argument('--isolated-lab', action='store_true', required=True)
-    p.add_argument('--grouping-probe', type=int, choices=(1, 32), help='read-only experimental known-key inventory')
+    modes = p.add_mutually_exclusive_group()
+    modes.add_argument('--country-app-probe', action='store_true', help='read-only scoped country known-key inventory')
+    modes.add_argument('--grouping-probe', type=int, choices=(1, 32), help='read-only experimental known-key inventory')
     a = p.parse_args()
     if os.name != 'nt':
         raise RuntimeError('requires an isolated Windows lab')
@@ -108,6 +111,8 @@ def main():
     raw = verified_bytes(a.transcript, a.transcript_sha256, MAX_TRANSCRIPT)
     count = (plan.prefix_count * len(plan.directions) if a.grouping_probe is None
              else wfp_probe_filter_count(plan, a.grouping_probe))
+    if a.country_app_probe:
+        count, _ = country_app_payload(plan, a.approve_digest)
     keys = extract_keys(raw, count)
     observer = a.observer.resolve(strict=True)
     if observer.name.lower() != 'nyx-sentinel-wfp-inventory.exe':

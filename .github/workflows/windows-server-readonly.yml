@@ -1,15 +1,18 @@
 name: Sentinel Server 2022 read-only WFP evidence
 on:
   push:
-    branches: [engineering/m0.17-native-ci]
+    branches: [engineering/m0.17-native-ci, engineering/windows-country-blocking-lab]
     paths:
       - 'native/windows/**'
+      - 'nyx_sentinel/windows_country_lab.py'
+      - 'tests/test_windows_country_lab.py'
+      - 'tools/smoke_windows_country_lab.py'
       - '.github/workflows/windows-server-readonly.yml'
 permissions:
   contents: read
 jobs:
   wfp-readonly:
-    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push' && github.ref == 'refs/heads/engineering/m0.17-native-ci'
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push' && (github.ref == 'refs/heads/engineering/m0.17-native-ci' || github.ref == 'refs/heads/engineering/windows-country-blocking-lab')
     runs-on: windows-2022
     timeout-minutes: 10
     steps:
@@ -20,6 +23,20 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
+      - name: Validate exact full-size provider payload and compile the app-scoped helper without running it
+        if: github.ref == 'refs/heads/engineering/windows-country-blocking-lab'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          python -m unittest discover -s tests -p 'test_windows_country_lab.py' -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m tools.smoke_windows_country_lab
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $out = Join-Path $env:RUNNER_TEMP 'sentinel-country-helper'
+          python tools/build_wfp_native.py . $out --cmake (Get-Command cmake.exe -ErrorAction Stop).Source
+          if ($LASTEXITCODE) { Get-Content "$out/compile.log" -Tail 40 -ErrorAction SilentlyContinue; exit $LASTEXITCODE }
+          Get-Content "$out/build-result.json"
       - name: Build only read-only target and inspect PE import table
         shell: pwsh
         run: |
@@ -56,9 +73,10 @@ jobs:
           if ($manifest.commit -ne $env:GITHUB_SHA -or $manifest.exe_sha256 -ne (Get-FileHash $exe -Algorithm SHA256).Hash) { throw 'Evidence identity mismatch' }
           & $exe 2>&1 | Tee-Object "$out/evidence/read-only.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (-not (Select-String -Quiet -SimpleMatch 'WFP_COUNTRY_APP_READ_ONLY scoped_conditions=4 native_classification=NOT_RUN mutation=NONE' "$out/evidence/read-only.txt")) { throw 'Required app-scope construction proof missing' }
           if (-not (Select-String -Quiet -SimpleMatch 'WFP_READ_ONLY_PASS layers=4 construction=8 refused=6 native_classification=NOT_RUN mutation=NONE' "$out/evidence/read-only.txt")) { throw 'Read-only proof missing' }
       - name: Retain evidence only
-        if: always()
+        if: always() && github.ref == 'refs/heads/engineering/m0.17-native-ci'
         uses: actions/upload-artifact@v4
         with:
           name: windows-server-readonly-evidence
