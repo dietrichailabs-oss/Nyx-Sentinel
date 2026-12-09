@@ -1,0 +1,34 @@
+name: Sentinel staged country search Linux compatibility (offline)
+on:
+  push:
+    branches: [engineering/country-search-convergence]
+    paths:
+      - '.github/workflows/country-search-linux.yml'
+permissions:
+  contents: read
+jobs:
+  country-search-linux:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: '77223d75ffc5eeb55ce05296a6d19109bafe12f5'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Required real Tk targeted cross-platform regression
+        env:
+          NYX_REQUIRE_TK_TEST: '1'
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(git rev-parse HEAD)" = 77223d75ffc5eeb55ce05296a6d19109bafe12f5
+          python -I -c 'import sys, tkinter; assert sys.version_info[:3] == (3,14,10); print("Tcl/Tk", tkinter.TclVersion, tkinter.TkVersion)'
+          command -v xvfb-run
+          command -v xauth
+          xvfb-run -a python -m unittest discover -s tests -p test_country_search_desktop.py -v
