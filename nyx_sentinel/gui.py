@@ -58,7 +58,7 @@ def _country_label(code: str) -> str:
 
 
 class Dashboard:
-    def __init__(self, root: tk.Tk, *, review_endpoint=None):
+    def __init__(self, root: tk.Tk, *, review_endpoint=None, native_lab=None):
         self.root = root
         self.root.title("Nyx Sentinel   |   Project Resurrection")
         self.root.geometry("1240x790")
@@ -74,7 +74,12 @@ class Dashboard:
         self.dark = True
         self.palette = DARK
         self.active = True
-        self.page = "overview"
+        self.native_trial = None
+        if native_lab is not None:
+            from .native_desktop import DesktopTrial
+            self.native_trial = DesktopTrial(native_lab)
+        self.native_status = tk.StringVar()
+        self.page = "native" if self.native_trial else "overview"
         self.poll_id = None
         self.queue_id = None
         self.closed = False
@@ -169,6 +174,8 @@ class Dashboard:
         self.stage_country_button = None
         self.review_button = None
 
+        self.native_apply_button = self.native_stop_button = None
+
         # Header blends into the real Windows titlebar via DWM caption colors.
         header = tk.Frame(self.root, bg=p["shell"], height=72)
         header.pack(fill="x")
@@ -188,7 +195,8 @@ class Dashboard:
             side="right", padx=(0, 22))
         tag = tk.Frame(header, bg=p["subtle"], padx=10, pady=6)
         tag.pack(side="right", padx=14)
-        self._tk_label(tag, "●  MONITOR ONLY", size=9, color="warning", bold=True).pack()
+        self._tk_label(tag, "●  ISOLATED LAB" if self.native_trial else "●  MONITOR ONLY",
+                       size=9, color="warning", bold=True).pack()
 
         body = tk.Frame(self.root, bg=p["base"])
         body.pack(fill="both", expand=True)
@@ -197,7 +205,8 @@ class Dashboard:
         sidebar.pack_propagate(False)
         self._tk_label(sidebar, "WORKSPACE", size=8, color="muted", bold=True).pack(
             anchor="w", padx=22, pady=(26, 14))
-        for title, key in NAV:
+        nav = NAV + (("Lab blocking", "native"),) if self.native_trial else NAV
+        for title, key in nav:
             selected = self.page == key
             row = tk.Frame(sidebar, bg=p["subtle"] if selected else p["shell"], height=48)
             row.pack(fill="x", padx=11, pady=3)
@@ -251,10 +260,60 @@ class Dashboard:
             self._lists()
         elif self.page == "policy":
             self._policy_page()
+        elif self.page == "native" and self.native_trial:
+            self._native_page()
         elif self.page == "history":
             self._history_page()
         else:
             self._about()
+
+    def _native_page(self):
+        approval = self.native_trial.approval
+        self._page_header("Isolated Linux blocking",
+                          "Apply one administrator-approved policy in a disposable Linux lab. "
+                          "Staging a country or changing the draft does not change this policy.")
+        panel = self._panel(self.main)
+        panel.pack(fill="x")
+        self._tk_label(panel, f"{approval.count:,} effective prefixes · {approval.lease_seconds}s maximum lease",
+                       size=12, bold=True).pack(anchor="w")
+        self._tk_label(panel, approval.endpoint.digest, color="muted", wraplength=670,
+                       justify="left").pack(anchor="w", pady=(5, 15))
+        self.native_apply_button = self._button(panel, "Apply reviewed policy", self._apply_native, primary=True)
+        self.native_apply_button.pack(anchor="w", pady=4)
+        self.native_stop_button = self._button(panel, "Stop and verify cleanup", self._stop_native, warning=True)
+        self.native_stop_button.pack(anchor="w", pady=4)
+        self._tk_label(panel, textvariable=self.native_status, wraplength=680,
+                       justify="left").pack(anchor="w", pady=(14, 0))
+        self._render_native()
+
+    def _apply_native(self):
+        if self.native_trial.state != "READY":
+            return
+        if messagebox.askyesno("Apply reviewed lab policy",
+                               "Activate the exact policy shown here until you stop it or its lease expires?",
+                               parent=self.root, default=messagebox.NO):
+            self.native_trial.apply()
+            self._render_native()
+
+    def _stop_native(self):
+        self.native_trial.stop()
+        self._render_native()
+
+    def _render_native(self):
+        state = self.native_trial.state
+        self.native_status.set({
+            "READY": "Ready. No trial started by this window.",
+            "STARTING": "Connecting to the lab service and checking activation…",
+            "ACTIVE": "Active. The lab service reports that the approved policy is installed.",
+            "STOPPING": "Stop requested. Waiting for verified rule removal…",
+            "OFF_CONFIRMED": "Off. The lab service verified that its trial rules were removed.",
+            "NOT_APPLIED": "Not applied. This window did not request activation.",
+            "UNCONFIRMED": "Unconfirmed. Check service-side cleanup before another trial.",
+        }[state])
+        if self.native_apply_button:
+            self.native_apply_button.configure(state="normal" if state == "READY" else "disabled")
+        if self.native_stop_button:
+            self.native_stop_button.configure(state="normal" if state in ("STARTING", "ACTIVE") else "disabled")
 
     def _stat_card(self, parent, title, value_var, note, color="accent"):
         card = self._panel(parent, pad=17)
@@ -524,6 +583,9 @@ class Dashboard:
                     self.review_button.configure(state="normal")
         except Empty:
             pass
+        if self.native_trial:
+            self.native_trial.drain()
+            self._render_native()
         self.queue_id = self.root.after(250, self._queue_check)
 
     def _load_staged_indexes(self):
@@ -969,6 +1031,10 @@ class Dashboard:
         self._render_history()
 
     def exit(self):
+        if self.native_trial and self.native_trial.busy:
+            self._stop_native()
+            self._navigate("native")
+            return
         self.closed = True
         self._disable_history()
         if self.poll_id is not None:
@@ -1139,7 +1205,7 @@ class PolicyDraftWindow:
             self.window.after_cancel(self.poll_id)
         self.window.destroy()
 
-def launch(*, review_endpoint=None):
+def launch(*, review_endpoint=None, native_lab=None):
     root = tk.Tk()
-    Dashboard(root, review_endpoint=review_endpoint)
+    Dashboard(root, review_endpoint=review_endpoint, native_lab=native_lab)
     root.mainloop()

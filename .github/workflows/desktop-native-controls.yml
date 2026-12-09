@@ -1,0 +1,29 @@
+name: Sentinel isolated desktop enforcement
+on:
+  push:
+    branches: [engineering/desktop-native-controls]
+permissions:
+  contents: read
+jobs:
+  desktop-native-lab:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-native-controls'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install system Tk and virtual display on disposable runner
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends python3-tk python3-psutil xvfb xauth
+      - name: Regression tests without enforcement
+        run: xvfb-run -a /usr/bin/python3 -m unittest discover -s tests -q
+      - name: Check desktop Apply and Stop against isolated traffic
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          sudo -n /bin/sh tools/linux_native_acceptance.sh --authorized-disposable-host --desktop-authenticated | tee "$RUNNER_TEMP/desktop-native.log"
+          grep -q '"status": "ENGINEERING_DESKTOP_AUTH_PASS"' "$RUNNER_TEMP/desktop-native.log"

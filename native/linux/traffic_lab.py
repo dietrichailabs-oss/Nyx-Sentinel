@@ -182,6 +182,50 @@ with NativeLabSession(ReviewEndpoint(directory, 0, 65534, digest),
 '''
 
 
+APP_DESKTOP_CLIENT = r'''
+import os, sys, time, tkinter as tk
+from pathlib import Path
+from unittest.mock import patch
+directory, digest, count, lease = sys.argv[1:]
+assert os.geteuid() == 65534 and os.getegid() == 65534
+with open('/proc/self/status') as f:
+    caps = dict(line.split(':', 1) for line in f if line.startswith(('CapEff:', 'CapPrm:')))
+assert all(int(caps[k], 16) == 0 for k in ('CapEff', 'CapPrm'))
+sys.path.insert(0, directory + '/client-source')
+from nyx_sentinel.gui import Dashboard
+from nyx_sentinel.native_desktop import NativeDesktopApproval
+approved = NativeDesktopApproval.load(directory=directory, client_gid=65534,
+                                      digest=digest, plan_path=Path(directory) / 'desktop-plan.json')
+assert (approved.count, approved.lease_seconds) == (int(count), int(lease))
+root = tk.Tk()
+window = Dashboard(root, native_lab=approved)
+assert window.page == 'native'
+assert window.native_stop_button['state'] == 'disabled'
+
+def wait_for(state, text):
+    deadline = time.monotonic() + 16
+    while window.native_trial.state != state:
+        root.update()
+        if window.native_trial.state in ('UNCONFIRMED', 'NOT_APPLIED') or time.monotonic() > deadline:
+            raise RuntimeError(window.native_status.get())
+        time.sleep(0.02)
+    assert window.native_status.get().startswith(text)
+
+with patch('nyx_sentinel.gui.messagebox.askyesno', return_value=False):
+    window.native_apply_button.invoke()
+    assert window.native_trial.state == 'READY'
+with patch('nyx_sentinel.gui.messagebox.askyesno', return_value=True):
+    window.native_apply_button.invoke()
+    wait_for('ACTIVE', 'Active.')
+print('CLIENT_ACTIVE_REPORTED', flush=True)
+assert sys.stdin.readline() == 'cancel\n'
+window.native_stop_button.invoke()
+wait_for('OFF_CONFIRMED', 'Off.')
+assert window.native_apply_button['state'] == 'disabled'
+window.exit()
+print('CLIENT_CANCELLED', flush=True)
+'''
+
 def ready_line(child, seconds=5):
     # No buffered reads: preserve exactly the first complete marker and ensure
     # a later communicate() consumes only the final receiver result.
@@ -206,11 +250,13 @@ def main():
     p.add_argument('--isolated-lab', action='store_true', required=True)
     modes = p.add_mutually_exclusive_group()
     modes.add_argument('--authenticated', action='store_true', help='exercise real separate-UID authenticated native worker in the same isolated topology')
+    modes.add_argument('--desktop-authenticated', action='store_true', help='exercise real Tk controls and packet/rollback evidence in the isolated lab')
     modes.add_argument('--baseline-only', action='store_true', help='prove isolated TCP/UDP connectivity only; never invoke nft')
     modes.add_argument('--crash-lease', choices=('in', 'out'),
                        help='kill one real trial worker and measure timed-entry restoration; retain table until private namespace teardown')
     p.add_argument('--country-scale-ru', type=Path, help='local public RU provider JSON, no fetch inside lab; authenticated mode only')
     args = p.parse_args()
+    args.authenticated = args.authenticated or args.desktop_authenticated
     if args.country_scale_ru is not None and not args.authenticated:
         p.error('country scale requires authenticated mode')
     if os.geteuid() != 0:
@@ -265,9 +311,15 @@ def main():
         children.append(child)
         return child
     def auth_client(directory, plan, mode, uid=65534):
-        command = [sys.executable, '-I', '-B', '-u', '-c',
-                   APP_AUTH_CLIENT if mode == 'cancel' else AUTH_CLIENT, str(directory),
+        desktop = args.desktop_authenticated and mode == 'cancel'
+        source = APP_DESKTOP_CLIENT if desktop else APP_AUTH_CLIENT if mode == 'cancel' else AUTH_CLIENT
+        command = [sys.executable, '-I', '-B', '-u', '-c', source, str(directory),
                    plan.digest, str(plan.prefix_count), str(plan.lease_seconds)]
+        if desktop:
+            command = ['/usr/bin/xvfb-run', '-a', *command]
+            readable = directory / 'desktop-plan.json'
+            readable.write_bytes(encode_plan(plan))
+            readable.chmod(0o644)
         if mode == 'cancel':
             # Root-owned read-only source beneath the protected lab directory;
             # never depend on the runner home directory being accessible.
@@ -388,6 +440,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix='nyx-traffic-') as d:
             trials = (() if args.baseline_only else
                       ((args.crash_lease, None),) if args.crash_lease else
+                      (('in', 'cancel'), ('out', 'cancel')) if args.desktop_authenticated else
                       (('in', 'cancel'), ('out', 'disconnect')) if scale_raw is not None else
                       (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal'),
                        ('out', 'supervisor-kill'), ('in', 'expiry'),
@@ -734,6 +787,7 @@ def main():
             raise RuntimeError('namespace cleanup unconfirmed: ' + ', '.join(cleanup_failures))
     print(json.dumps({'status': 'BASELINE_ONLY_PASS' if args.baseline_only else
                                  'ENGINEERING_CRASH_LEASE_PASS' if args.crash_lease else
+                                 'ENGINEERING_DESKTOP_AUTH_PASS' if args.desktop_authenticated else
                                  'ENGINEERING_AUTH_RU_SCALE_PASS' if scale_raw is not None else
                                  'ENGINEERING_AUTH_NATIVE_PASS' if args.authenticated else 'ENGINEERING_TRAFFIC_PASS',
                       'checks': results,

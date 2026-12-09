@@ -59,6 +59,7 @@ class NativeGeneration:
             raise AdmissionError('separate unprivileged client UID required')
         self.state = 'READY_FOR_REVIEW'
         self.token = None
+        self.send_terminal = False
         self.worker = None
         self.identity = None
         self.nft = system_binary('nft')
@@ -66,6 +67,7 @@ class NativeGeneration:
     def open(self, uid):
         if uid != self.client_uid or self.token is not None or self.state != 'READY_FOR_REVIEW':
             raise AdmissionError('unauthorized or consumed generation')
+        self.send_terminal = False
         self.token = secrets.token_hex(32)
         return self.token
 
@@ -150,8 +152,10 @@ class NativeGeneration:
         if type(obj) is not dict:
             raise AdmissionError('invalid native request')
         op = obj.get('op')
-        if op == 'status' and set(obj) == {'op'} and self.state == 'READY_FOR_REVIEW':
-            pass
+        if op == 'status' and self.state == 'READY_FOR_REVIEW' and (
+            set(obj) == {'op'} or (set(obj) == {'op', 'terminal'} and obj['terminal'] is True)
+        ):
+            self.send_terminal = obj.get('terminal') is True
         elif (op == 'activate' and set(obj) == {'op', 'digest', 'challenge'}
               and self.state == 'READY_FOR_REVIEW'):
             if (type(obj['digest']) is not str or type(obj['challenge']) is not str
@@ -163,8 +167,11 @@ class NativeGeneration:
             self._stop()
         else:
             raise AdmissionError('unsupported native request or state')
+        return self._response()
+
+    def _response(self):
         return {'state': self.state, 'digest': self.plan.digest,
-                'challenge': token if self.state == 'READY_FOR_REVIEW' else None,
+                'challenge': self.token if self.state == 'READY_FOR_REVIEW' else None,
                 'prefix_count': self.plan.prefix_count, 'lease_seconds': self.plan.lease_seconds,
                 'mode': 'ISOLATED_NATIVE_LAB', 'traffic_verified': False}
 
@@ -173,6 +180,16 @@ class NativeGeneration:
         # transport open with a stale ACTIVE_REPORTED state. close() still
         # demands the exact cleanup report and independent table absence.
         return self.worker is not None and self.worker.poll() is not None
+
+    def finish(self, token):
+        # Only a subscribed, authenticated client that had an active worker
+        # can receive a terminal report. A failed absence check raises and no
+        # response is sent. Explicit cancel has already sent its own response.
+        notify = token == self.token and self.send_terminal and self.worker is not None
+        self.close(token)
+        if notify and self.state == 'CANCELLED':
+            return self._response()
+        return None
 
     def close(self, token):
         if token != self.token:
@@ -216,7 +233,7 @@ def main():
                 try:
                     listener.serve_one(accept_timeout=min(0.25, left),
                                        session_timeout=min(30, left),
-                                       active_timeout=plan.lease_seconds,
+                                       active_timeout=plan.lease_seconds, finish=generation.finish,
                                        stop=lambda: stop or generation.network_invalidated() or generation.worker_finished())
                 except socket.timeout:
                     pass

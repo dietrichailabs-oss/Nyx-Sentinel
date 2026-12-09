@@ -263,7 +263,7 @@ class LinuxReviewListener:
         self._cleanup()
 
     def serve_one(self, *, accept_timeout=2.0, session_timeout=2.0, stop=None,
-                  active_timeout=None):
+                  active_timeout=None, finish=None):
         if self._listener is None:
             raise AdmissionError('listener not open')
         if not 0 < accept_timeout <= 30 or not 0 < session_timeout <= 30:
@@ -274,6 +274,8 @@ class LinuxReviewListener:
         if active_timeout is not None and (type(active_timeout) is not int or
                                            not 0 < active_timeout <= MAX_LEASE):
             raise AdmissionError('invalid native active timeout')
+        if finish is not None and active_timeout is None:
+            raise AdmissionError('terminal delivery requires a native session')
         self._listener.settimeout(accept_timeout)
         conn, _ = self._listener.accept()
         token = None
@@ -298,7 +300,15 @@ class LinuxReviewListener:
                 pass  # no metadata to unauthorized/malformed peers
             finally:
                 if token is not None:
-                    self.generation.close(token)
+                    if finish is None:
+                        self.generation.close(token)
+                    else:
+                        terminal = finish(token)
+                        if terminal is not None:
+                            try:
+                                write_frame(_BoundedSocket(conn, 1.0), terminal)
+                            except OSError:
+                                pass  # client may already have disconnected
 
 
 def connect_review(directory, *, service_uid, client_gid, timeout=2.0):

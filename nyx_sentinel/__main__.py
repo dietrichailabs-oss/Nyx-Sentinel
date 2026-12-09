@@ -47,6 +47,13 @@ def build_parser():
 
     client.add_argument("--endpoint-plan", type=Path, help="Linux only: explicit local plan for observed coverage before review/cancel; requires --exercise-review")
 
+    desktop = commands.add_parser("lab-desktop", help="explicit isolated Linux native enforcement desktop")
+    desktop.add_argument("--isolated-lab", action="store_true", required=True)
+    desktop.add_argument("--review-directory", required=True)
+    desktop.add_argument("--client-gid", type=int, required=True)
+    desktop.add_argument("--approve-digest", required=True)
+    desktop.add_argument("--plan", type=Path, required=True)
+
     country_inspect = commands.add_parser("country-inspect", help="inspect locally cached or offline country file")
     country_inspect.add_argument("code", help="two-letter ISO country code")
     country_inspect.add_argument("--file", type=Path, help="offline ipverse JSON fixture")
@@ -144,6 +151,13 @@ def run(argv=None) -> int:
             print(json.dumps({"status": "VALIDATED INACTIVE PLAN", "backend": args.backend,
                               "sha256": plan.digest, "prefixes": plan.prefix_count,
                               "lease_seconds": plan.lease_seconds, "traffic_verified": False}, indent=2))
+        elif args.command == "lab-desktop":
+            from .gui import launch
+            from .native_desktop import NativeDesktopApproval
+            approval = NativeDesktopApproval.load(directory=args.review_directory,
+                                                  client_gid=args.client_gid,
+                                                  digest=args.approve_digest, plan_path=args.plan)
+            launch(native_lab=approval)
         elif args.command in ("gui", "review-client"):
             from .review_client import ReviewEndpoint, run_review_client
             values = (args.review_directory, args.service_uid, args.client_gid, args.approve_digest)
