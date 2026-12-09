@@ -153,6 +153,15 @@ try {
         if ((Get-ItemProperty -LiteralPath $registry).InstallLocation.TrimEnd('\') -ne $installRoot.TrimEnd('\')) { throw 'Unexpected install location' }
         & $InventoryPython -I -c "import runpy,sys; from pathlib import Path; m=runpy.run_path(sys.argv[1]); expected=m['inventory'](Path(sys.argv[2])); actual=m['inventory'](Path(sys.argv[3])); extra=set(actual)-set(expected); allowed={'unins000.exe','unins000.dat','unins000.msg'}; sys.exit(0 if {'unins000.exe','unins000.dat'}<=extra<=allowed and all(actual.get(k)==v for k,v in expected.items()) else 2)" "$PSScriptRoot/../packaging/windows/build_preview.py" $bundleRoot $installRoot
         if ($LASTEXITCODE) { throw 'Installed payload does not match built bundle' }
+        $shell = New-Object -ComObject WScript.Shell
+        foreach ($link in @(@('Nyx Sentinel Preview.lnk','NyxSentinelPreview.exe'),
+                            @('Nyx Sentinel User Guide.lnk','README.txt'))) {
+            $shortcutPath = Join-Path $group $link[0]
+            if (-not (Test-Path -LiteralPath $shortcutPath -PathType Leaf)) { throw 'Expected Start shortcut missing' }
+            $shortcut = $shell.CreateShortcut($shortcutPath)
+            if ($shortcut.TargetPath -ne (Join-Path $installRoot $link[1])) { throw 'Incorrect Start shortcut target' }
+        }
+        if (Test-Path -LiteralPath $commonGroup) { throw 'Unexpected machine-wide Start shortcut' }
         $exePath=Join-Path $installRoot 'NyxSentinelPreview.exe'
         # The frozen smoke refuses any nonempty LOCALAPPDATA before imports.
         # Keep installed payload and installer state outside the fresh child workspace.
@@ -211,6 +220,6 @@ try {
 }
 if ($installMode) {
     if (-not $installVerified -or -not $cleanupVerified -or (Get-FileHash -LiteralPath $installerPath -Algorithm SHA256).Hash -ne $installerHash) { throw 'Installer lifecycle unconfirmed' }
-    [ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;installer_sha256=$installerHash;token='non-elevated';installed_inventory='PASS';desktop='PASS';per_user_uninstall='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json | Set-Content -LiteralPath $LifecycleEvidence
+    [ordered]@{status='PASS';source_commit=$env:GITHUB_SHA;installer_sha256=$installerHash;token='non-elevated';installed_inventory='PASS';start_shortcuts='PASS';desktop='PASS';per_user_uninstall='PASS';firewall='NOT RUN';release='BLOCKED'} | ConvertTo-Json | Set-Content -LiteralPath $LifecycleEvidence
     Write-Output 'Restricted per-user preview install, exact installed inventory, desktop launch and uninstall PASS; firewall NOT RUN'
 }

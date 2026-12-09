@@ -72,6 +72,10 @@ jobs:
           ! grep -q 'lab-desktop' "$out/installed-help.txt"
           sudo -n /bin/sh "$labroot/tools/linux_native_acceptance.sh" --authorized-disposable-host --desktop-authenticated | tee "$out/installed-lab.txt"
           grep -q '"status": "ENGINEERING_DESKTOP_AUTH_PASS"' "$out/installed-lab.txt"
+          /usr/bin/python3 -c 'from pathlib import Path; import sys; from nyx_sentinel.country import download_country, parse_country; data = download_country("RU", timeout=30); parse_country(data, "RU"); Path(sys.argv[1]).write_bytes(data)' "$out/ru-country-fixture.json"
+          sudo -n /bin/sh "$labroot/tools/linux_native_acceptance.sh" --authorized-disposable-host --desktop-authenticated --country-scale-ru "$out/ru-country-fixture.json" | tee "$out/installed-country-scale.txt"
+          grep -q '"status": "ENGINEERING_DESKTOP_RU_SCALE_PASS"' "$out/installed-country-scale.txt"
+          rm -- "$out/ru-country-fixture.json"
           cleanup
           trap - EXIT
           for pkg in "$preview" "$lab"; do

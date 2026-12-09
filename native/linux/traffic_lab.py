@@ -442,6 +442,7 @@ def main():
         with tempfile.TemporaryDirectory(prefix='nyx-traffic-') as d:
             trials = (() if args.baseline_only else
                       ((args.crash_lease, None),) if args.crash_lease else
+                      (('in', 'cancel'), ('out', 'cancel')) if args.desktop_authenticated and scale_raw is not None else
                       (('in', 'cancel'), ('out', 'cancel'), ('in', 'expiry')) if args.desktop_authenticated else
                       (('in', 'cancel'), ('out', 'disconnect')) if scale_raw is not None else
                       (('in', 'cancel'), ('out', 'disconnect'), ('in', 'signal'),
@@ -457,8 +458,8 @@ def main():
                 if args.authenticated and client_mode in ('cancel', 'disconnect'):
                     # Exercise actual staged-country compilation through the
                     # authenticated worker, not a second simulated policy.
-                    # Synthetic catalogue only: these addresses are never
-                    # routed outside the original disconnected namespaces.
+                    # Public or synthetic fixture addresses are never routed
+                    # outside the original disconnected namespaces.
                     store = CountryStore(Path(d) / 'country-fixture')
                     fixture = {
                         'country': 'Synthetic lab fixture (not geographic data)',
@@ -794,6 +795,7 @@ def main():
             raise RuntimeError('namespace cleanup unconfirmed: ' + ', '.join(cleanup_failures))
     print(json.dumps({'status': 'BASELINE_ONLY_PASS' if args.baseline_only else
                                  'ENGINEERING_CRASH_LEASE_PASS' if args.crash_lease else
+                                 'ENGINEERING_DESKTOP_RU_SCALE_PASS' if args.desktop_authenticated and scale_raw is not None else
                                  'ENGINEERING_DESKTOP_AUTH_PASS' if args.desktop_authenticated else
                                  'ENGINEERING_AUTH_RU_SCALE_PASS' if scale_raw is not None else
                                  'ENGINEERING_AUTH_NATIVE_PASS' if args.authenticated else 'ENGINEERING_TRAFFIC_PASS',

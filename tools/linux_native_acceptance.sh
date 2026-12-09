@@ -5,7 +5,7 @@ if [ "$#" -eq 1 ] && [ "$1" = --help ]; then
     printf '%s\n' 'Usage (existing root on an authorized disposable host only):' \
         '  tools/linux_native_acceptance.sh --authorized-disposable-host --traffic' \
         '  tools/linux_native_acceptance.sh --authorized-disposable-host --authenticated' \
-        '  tools/linux_native_acceptance.sh --authorized-disposable-host --desktop-authenticated' \
+        '  tools/linux_native_acceptance.sh --authorized-disposable-host --desktop-authenticated [--country-scale-ru FILE]' \
         '  tools/linux_native_acceptance.sh --authorized-disposable-host --crash-lease in|out'
     exit 0
 fi
@@ -14,7 +14,7 @@ shift
 case "$1:$#" in
     --traffic:1) shift ;;
     --authenticated:1|--desktop-authenticated:1) ;;
-    --authenticated:3) [ "$2" = --country-scale-ru ] && [ -f "$3" ] || exit 2 ;;
+    --authenticated:3|--desktop-authenticated:3) [ "$2" = --country-scale-ru ] && [ -f "$3" ] || exit 2 ;;
     --crash-lease:2) [ "$2" = in ] || [ "$2" = out ] || exit 2 ;;
     *) echo 'Invalid acceptance mode' >&2; exit 2 ;;
 esac

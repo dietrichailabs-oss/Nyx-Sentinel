@@ -20,5 +20,7 @@ fixture. The main dev rig is not part of this test. Use the existing
 grouping experiment, but keep its evidence separate from production acceptance.
 
 Run Linux packaging and the installed isolated lab independently of the
-Windows backend. The regular DEB remains monitor-only. The lab DEB keeps a
+Windows backend. The regular DEB remains monitor-only. Installed lab CI tests both a synthetic
+policy and a full-size public country policy inside disconnected namespaces.
+The lab DEB keeps a
 separate package identity and has no automatic activation or service.

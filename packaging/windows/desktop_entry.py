@@ -54,7 +54,8 @@ def verify_untrusted_status_pipe():
     from nyx_sentinel import winpipe, windows_status
     if (os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
             or os.environ.get('GITHUB_REPOSITORY') != 'dietrichailabs-oss/Nyx-Sentinel'
-            or os.environ.get('GITHUB_REF') != 'refs/heads/engineering/m0.17-native-ci'
+            or os.environ.get('GITHUB_REF') not in ('refs/heads/engineering/m0.17-native-ci',
+                                                    'refs/heads/engineering/release-acceptance')
             or os.environ.get('GITHUB_EVENT_NAME') != 'push' or elevated()):
         raise RuntimeError('hosted restricted fixture required')
     api = winpipe._Api()
@@ -90,7 +91,8 @@ def verify_pipe_open_attribute_requirement(sid):
     from nyx_sentinel import winpipe
     if (os.environ.get('RUNNER_ENVIRONMENT') != 'github-hosted'
             or os.environ.get('GITHUB_REPOSITORY') != 'dietrichailabs-oss/Nyx-Sentinel'
-            or os.environ.get('GITHUB_REF') != 'refs/heads/engineering/m0.17-native-ci'
+            or os.environ.get('GITHUB_REF') not in ('refs/heads/engineering/m0.17-native-ci',
+                                                    'refs/heads/engineering/release-acceptance')
             or os.environ.get('GITHUB_EVENT_NAME') != 'push' or elevated()):
         raise RuntimeError('hosted restricted fixture required')
     api = winpipe._Api()
