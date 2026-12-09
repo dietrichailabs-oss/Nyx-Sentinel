@@ -1,0 +1,99 @@
+name: Sentinel exact patched runtime offline regression
+on:
+  push:
+    branches: [engineering/country-search-convergence]
+    paths:
+      - '.github/workflows/patched-runtime-regression.yml'
+permissions:
+  contents: read
+jobs:
+  patched-runtime-regression:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push'
+    runs-on: windows-2022
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          ref: '77223d75ffc5eeb55ce05296a6d19109bafe12f5'
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: python/cpython-bin-deps
+          ref: ef8a8d56d8eb5285bef39a1c6c9887f48b9b9d58
+          path: upstream-openssl
+          persist-credentials: false
+      - name: Prepare disposable CPython copy with exact upstream patch pair
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/engineering/country-search-convergence') { throw 'unexpected execution environment' }
+          if ((git rev-parse HEAD) -cne '77223d75ffc5eeb55ce05296a6d19109bafe12f5') { throw 'source identity mismatch' }
+          $upstream = Join-Path $env:GITHUB_WORKSPACE 'upstream-openssl'
+          if ((git -C $upstream rev-parse HEAD) -ne 'ef8a8d56d8eb5285bef39a1c6c9887f48b9b9d58') { throw 'upstream identity mismatch' }
+          $base = python -I -c "import sys,ssl; assert sys.version_info[:3]==(3,14,10) and ssl.OPENSSL_VERSION.split()[1]=='3.5.9'; print(sys.base_prefix)"
+          if ($LASTEXITCODE -or -not (Test-Path -LiteralPath $base -PathType Container)) { throw 'unexpected stock runtime' }
+          $copy = Join-Path $env:RUNNER_TEMP 'sentinel-patched-python'
+          if (Test-Path -LiteralPath $copy) { throw 'copy already exists' }
+          Copy-Item -LiteralPath $base -Destination $copy -Recurse
+          $pins = @{
+            'libssl-3.dll' = @('b7aa005dbed6419c3c1f296adcdf0bd76a444c32','bb341d208efc9bd568ee39200c7fe590057a4ffc08f1553978e11cd740e0caa9')
+            'libcrypto-3.dll' = @('0fdef76d75488fbfede2367f55275e06131e7b99','2e9c9fc7863e9eeb8bc5a75b6e149425fe89e55bd6215928daeedba495baa01a')
+          }
+          foreach ($name in @('libssl-3.dll','libcrypto-3.dll')) {
+            $source = Join-Path $upstream "amd64/$name"
+            $expected = git -C $upstream rev-parse "HEAD:amd64/$name"
+            if ($LASTEXITCODE) { throw 'missing upstream blob' }
+            $actual = git -C $upstream hash-object --no-filters $source
+            if ($LASTEXITCODE -or $actual -cne $expected -or $actual -cne $pins[$name][0] -or (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant() -cne $pins[$name][1]) { throw 'upstream blob mismatch' }
+            $targets = @(Get-ChildItem -LiteralPath $copy -Filter $name -Recurse -File)
+            if ($targets.Count -ne 1) { throw 'unexpected runtime DLL inventory' }
+            Copy-Item -LiteralPath $source -Destination $targets[0].FullName -Force
+            $digest = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash
+            if ((Get-FileHash -LiteralPath $targets[0].FullName -Algorithm SHA256).Hash -ne $digest) { throw 'copy digest mismatch' }
+            Write-Output ("PATCH_PAIR=" + $name + ":" + $expected + ":" + $digest)
+          }
+          $probe = @'
+          import ctypes, hashlib, ssl, sys
+          from pathlib import Path
+          assert sys.version_info[:3] == (3,14,10)
+          assert ssl.OPENSSL_VERSION.split()[1] == "3.5.10"
+          assert hashlib.sha256(b"abc").hexdigest() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+          ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+          assert ctx.check_hostname and ctx.verify_mode == ssl.CERT_REQUIRED
+          ctx.wrap_bio(ssl.MemoryBIO(), ssl.MemoryBIO(), server_hostname="example.invalid")
+          k = ctypes.WinDLL("kernel32", use_last_error=True)
+          k.GetModuleHandleW.argtypes = [ctypes.c_wchar_p]
+          k.GetModuleHandleW.restype = ctypes.c_void_p
+          k.GetModuleFileNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_uint]
+          k.GetModuleFileNameW.restype = ctypes.c_uint
+          root = Path(sys.base_prefix).resolve()
+          for name in ("libssl-3.dll", "libcrypto-3.dll"):
+              handle = k.GetModuleHandleW(name)
+              assert handle
+              buf = ctypes.create_unicode_buffer(32768)
+              n = k.GetModuleFileNameW(handle, buf, len(buf))
+              assert 0 < n < len(buf)
+              path = Path(buf.value).resolve()
+              assert path.is_relative_to(root) and path.name.lower() == name
+              print("PATCH_RUNTIME_LOADED=" + name + ":" + hashlib.sha256(path.read_bytes()).hexdigest())
+          print("PATCH_RUNTIME_OFFLINE_PROBE=PASS", ssl.OPENSSL_VERSION)
+          '@
+          & "$copy/python.exe" -I -c $probe
+          if ($LASTEXITCODE) { throw 'patched runtime offline probe failed' }
+          "SENTINEL_PATCH_PY=$copy/python.exe" >> $env:GITHUB_ENV
+      - name: Exact patched runtime full offline source regression
+        env:
+          NYX_REQUIRE_TK_TEST: '1'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (git rev-parse HEAD) -cne '77223d75ffc5eeb55ce05296a6d19109bafe12f5') { throw 'source/environment refused' }
+          & $env:SENTINEL_PATCH_PY -I -c "import sys,ssl; assert sys.version_info[:3]==(3,14,10) and ssl.OPENSSL_VERSION.split()[1]=='3.5.10'; print('REGRESSION_RUNTIME='+sys.version.split()[0]+' '+ssl.OPENSSL_VERSION)"
+          if ($LASTEXITCODE) { throw 'patched runtime refused' }
+          & $env:SENTINEL_PATCH_PY -m unittest discover -s tests -v
+          if ($LASTEXITCODE) { throw 'offline regression failed' }
+          Write-Output 'PATCHED_RUNTIME_SOURCE_REGRESSION=PASS; ARTIFACT_UPLOAD=NOT_REQUESTED; RELEASE=BLOCKED'
