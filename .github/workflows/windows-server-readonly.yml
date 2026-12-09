@@ -31,8 +31,10 @@ jobs:
           if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
           python -m unittest discover -s tests -p 'test_windows_country_lab.py' -v
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          python -m tools.smoke_windows_country_lab
+          $estimate = python -m tools.smoke_windows_country_lab --write-scoped-payload "$env:RUNNER_TEMP/sentinel-scoped-country-input.txt"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $estimate | Set-Content "$env:RUNNER_TEMP/sentinel-scoped-estimate.json" -Encoding utf8
+          $estimate | Write-Output
           $out = Join-Path $env:RUNNER_TEMP 'sentinel-country-helper'
           python tools/build_wfp_native.py . $out --cmake (Get-Command cmake.exe -ErrorAction Stop).Source
           if ($LASTEXITCODE) { Get-Content "$out/compile.log" -Tail 40 -ErrorAction SilentlyContinue; exit $LASTEXITCODE }
@@ -62,6 +64,23 @@ jobs:
           if (-not $actual -or @($actual | Where-Object { $_ -cnotin $allowed }).Count) { throw 'Unexpected WFP import; execution refused' }
           foreach ($required in @('FwpmLayerGetByKey0','FwpmFilterEnum0','FwpmTransactionBegin0')) { if ($required -cnotin $actual) { throw 'Required WFP read API missing' } }
           [ordered]@{commit=$env:GITHUB_SHA; exe_sha256=(Get-FileHash $exe -Algorithm SHA256).Hash; source_sha256=(Get-FileHash native/windows/wfp_trial.cpp -Algorithm SHA256).Hash; os_build=[Environment]::OSVersion.Version.ToString(); wfp_imports=$actual; native_enforcement='NOT RUN'} | ConvertTo-Json | Set-Content "$out/evidence/manifest.json"
+      - name: Construct every native filter from the exact approved country payload without opening WFP
+        if: github.ref == 'refs/heads/engineering/windows-country-blocking-lab'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'sentinel-wfp-readonly'
+          $exe = "$out/build/Release/nyx-sentinel-wfp-readonly.exe"
+          $manifest = Get-Content "$out/evidence/manifest.json" -Raw | ConvertFrom-Json
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $manifest.commit -cne $env:GITHUB_SHA -or (Get-FileHash $exe -Algorithm SHA256).Hash -cne $manifest.exe_sha256) { throw 'Read-only binary identity refused' }
+          $payload = "$env:RUNNER_TEMP/sentinel-scoped-country-input.txt"
+          $estimate = Get-Content "$env:RUNNER_TEMP/sentinel-scoped-estimate.json" -Raw | ConvertFrom-Json
+          if ((Get-FileHash $payload -Algorithm SHA256).Hash.ToLowerInvariant() -cne $estimate.payload_sha256) { throw 'Exact country payload identity refused' }
+          $receipt = Get-Content -LiteralPath $payload -Raw | & $exe --validate-country-payload
+          $expected = "WFP_COUNTRY_CAPACITY_READ_ONLY conditions=$($estimate.directional_addresses) filters=$($estimate.grouped_app_scoped_filters) engine_opened=NO native_classification=NOT_RUN"
+          if ($LASTEXITCODE -or $receipt -cne $expected) { throw 'Native read-only full-scale construction refused' }
+          $receipt | Write-Output
+          Remove-Item -LiteralPath $payload
       - name: Read-only enumeration and local condition construction
         shell: pwsh
         run: |

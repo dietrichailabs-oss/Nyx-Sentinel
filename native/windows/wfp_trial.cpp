@@ -261,6 +261,43 @@ static void with_rule_filter(const GUID& sublayer, const Rule& rule, Visitor vis
     // No permit, callout, boot-time, persistent, or clear-action-right flags.
     visit(filter);
 }
+static std::vector<Rule> parse_rules(std::istream& input, bool country, unsigned group_size,
+        const FWP_BYTE_BLOB* app, unsigned& lease, size_t& condition_count) {
+    if (country != (app != nullptr) || (group_size != 1 && group_size != 32) ||
+        (country && group_size != 32))
+        throw std::runtime_error("invalid scoped group construction");
+    // Only the independent app-scoped experiment has a larger address
+    // budget. Never accept its stream on an unscoped filter path.
+    std::string magic, dir, text, extra;
+    unsigned count = 0;
+    if (!(input >> magic >> lease >> count) ||
+        magic != (country ? "NYX_SENTINEL_COUNTRY_APP_V1" : "NYX_SENTINEL_LAB_V2") ||
+        lease < 5 || lease > (country ? 60u : 300u) || count < 1 ||
+        count > (country ? 65536u : 4096u))
+        throw std::runtime_error("invalid bounded trial header");
+    std::vector<Rule> rules;
+    std::set<std::pair<std::string,std::string>> seen;
+    for (unsigned i = 0; i < count; ++i) {
+        if (!(input >> dir >> text) || (dir != "in" && dir != "out") || !seen.emplace(dir,text).second)
+            throw std::runtime_error("invalid or duplicate rule");
+        auto p = parse_prefix(text);
+        check_block(p);
+        const bool inbound = dir == "in";
+        if (!rules.empty() && rules.back().inbound == inbound &&
+            rules.back().prefix.family == p.family && rules.back().size() < group_size)
+            rules.back().additional.push_back(p);
+        else {
+            rules.push_back({inbound, p});
+            rules.back().app_id = app;
+        }
+    }
+    if (input >> extra) throw std::runtime_error("trailing plan data");
+    condition_count = 0;
+    for (const auto& rule : rules) condition_count += rule.size();
+    if (condition_count != count || rules.empty() || rules.size() > 4096)
+        throw std::runtime_error("group inventory mismatch");
+    return rules;
+}
 #ifndef NYX_WFP_READ_ONLY
 static void add_rule(HANDLE engine, const GUID& sublayer, Rule& rule) {
     with_rule_filter(sublayer, rule, [&](FWPM_FILTER0& filter) {
@@ -302,40 +339,13 @@ int wmain(int argc, wchar_t** argv) {
             else if (mode != L"--grouping-probe=1")
                 throw std::runtime_error("invalid grouping experiment");
         }
-        // Only the independent app-scoped experiment has a larger address
-        // budget. Never accept its stream on an unscoped filter path.
-        std::string magic, dir, text, extra;
-        unsigned lease = 0, count = 0;
-        if (!(std::cin >> magic >> lease >> count) ||
-            magic != (country ? "NYX_SENTINEL_COUNTRY_APP_V1" : "NYX_SENTINEL_LAB_V2") ||
-            lease < 5 || lease > (country ? 60u : 300u) || count < 1 ||
-            count > (country ? 65536u : 4096u))
-            throw std::runtime_error("invalid bounded trial header");
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2,2), &wsa) != 0) throw std::runtime_error("WSAStartup");
         std::unique_ptr<FWP_BYTE_BLOB, WfpFree> app;
         if (country) app = approved_app_id(argv[3]);
-        std::vector<Rule> rules;
-        std::set<std::pair<std::string,std::string>> seen;
-        for (unsigned i = 0; i < count; ++i) {
-            if (!(std::cin >> dir >> text) || (dir != "in" && dir != "out") || !seen.emplace(dir,text).second)
-                throw std::runtime_error("invalid or duplicate rule");
-            auto p = parse_prefix(text);
-            check_block(p);
-            const bool inbound = dir == "in";
-            if (probe && !rules.empty() && rules.back().inbound == inbound &&
-                rules.back().prefix.family == p.family && rules.back().size() < group_size)
-                rules.back().additional.push_back(p);
-            else {
-                rules.push_back({inbound, p});
-                rules.back().app_id = app.get();
-            }
-        }
-        if (std::cin >> extra) throw std::runtime_error("trailing plan data");
+        unsigned lease = 0;
         size_t condition_count = 0;
-        for (const auto& rule : rules) condition_count += rule.size();
-        if (condition_count != count || rules.empty() || rules.size() > 4096)
-            throw std::runtime_error("group inventory mismatch");
+        auto rules = parse_rules(std::cin, country, group_size, app.get(), lease, condition_count);
         const SIZE_T memory_before = probe ? private_bytes() : 0;
         Session engine;
         FWPM_SESSION0 session{};
@@ -417,10 +427,34 @@ int wmain(int argc, wchar_t** argv) {
 #else
 // Hosted evidence target: write-capable trial entry point is not compiled.
 // No filter, sublayer, provider, callout or firewall writes.
-int main() {
+int main(int argc, char** argv) {
     try {
+        const bool capacity = argc == 2 && std::string(argv[1]) == "--validate-country-payload";
+        if (argc != 1 && !capacity) throw std::runtime_error("unknown read-only mode");
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2,2), &wsa) != 0) throw std::runtime_error("WSAStartup");
+        if (capacity) {
+            UINT8 identity[3]{0x4e,0x59,0x58};
+            FWP_BYTE_BLOB app{3, identity}; // Synthetic, never handed to the engine.
+            unsigned lease = 0;
+            size_t count = 0;
+            const auto rules = parse_rules(std::cin, true, 32, &app, lease, count);
+            const GUID dummy{};
+            for (const auto& rule : rules)
+                with_rule_filter(dummy, rule, [&](FWPM_FILTER0& filter) {
+                    if (filter.numFilterConditions != rule.condition_size() ||
+                        filter.action.type != FWP_ACTION_BLOCK || filter.flags ||
+                        !app_matches(filter.filterCondition[rule.size()], app))
+                        throw std::runtime_error("country scope construction refused");
+                    for (size_t i = 0; i < rule.size(); ++i)
+                        if (!condition_matches(filter.filterCondition[i], rule.at(i)))
+                            throw std::runtime_error("country address construction refused");
+                });
+            WSACleanup();
+            std::cout << "WFP_COUNTRY_CAPACITY_READ_ONLY conditions=" << count
+                      << " filters=" << rules.size() << " engine_opened=NO native_classification=NOT_RUN\n";
+            return 0;
+        }
         Session engine;
         FWPM_SESSION0 session{};
         session.txnWaitTimeoutInMSec = 5000;
