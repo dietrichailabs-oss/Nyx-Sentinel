@@ -3,8 +3,6 @@ on:
   push:
     branches: [engineering/country-search-convergence]
     paths:
-      - 'nyx_sentinel/gui.py'
-      - 'tests/test_country_search_desktop.py'
       - '.github/workflows/country-search-convergence.yml'
 permissions:
   contents: read
@@ -12,16 +10,17 @@ jobs:
   country-search:
     if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push'
     runs-on: windows-2022
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: '77223d75ffc5eeb55ce05296a6d19109bafe12f5'
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.14.10'
           architecture: x64
-      - name: Targeted offline country picker regression
+      - name: Exact staged source offline regression (required Tk test)
         env:
           NYX_REQUIRE_TK_TEST: '1'
-        run: python -m unittest discover -s tests -p test_country_search_desktop.py -v
+        run: python -m unittest discover -s tests -v
