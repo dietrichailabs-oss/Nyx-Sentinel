@@ -15,7 +15,7 @@ PACKAGE = 'nyx-sentinel-preview'
 # Explicit user-space allowlist: no native helpers, service entrypoints, or fakes.
 MODULES = ('__init__', '__main__', 'countries_data', 'country', 'enforcement',
            'feeds', 'gui', 'history', 'lab_control', 'monitor', 'observations',
-           'policy', 'ranges', 'review_broker', 'review_client', 'service_admission', 'review_wire',
+           'policy', 'policy_preflight', 'ranges', 'review_broker', 'review_client', 'service_admission', 'review_wire',
            'window_chrome', 'linux_endpoint_review', 'linux_network_events')
 ASSETS = ('sentinel_banner.png', 'sentinel_icon.ico', 'sentinel_icon.png')
 
@@ -36,7 +36,7 @@ def build(output: Path, *, epoch: int):
         raise ValueError('invalid reproducibility epoch')
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    target = output / f'{PACKAGE}_{version}-2_amd64.deb'
+    target = output / f'{PACKAGE}_{version}-3_amd64.deb'
     if target.exists():
         raise FileExistsError(f'refusing to overwrite {target}')
     dpkg = shutil.which('dpkg-deb')
@@ -59,11 +59,13 @@ def build(output: Path, *, epoch: int):
                   staging / 'usr/share/pixmaps' / (PACKAGE + '.png'))
         doc = staging / 'usr/share/doc' / PACKAGE
         copy_file(local / 'copyright', doc / 'copyright')
-        copy_file(local / 'INSTALL.md', doc / 'README.md')
+        copy_file(local / 'INSTALL.md', doc / 'INSTALL.md')
+        for src, name in (('LICENSE', 'LICENSE'), ('EULA.txt', 'EULA.txt'), ('USER-GUIDE.md', 'README.md')):
+            copy_file(SOURCE / src, doc / name)
         size = (sum(p.stat().st_size for p in staging.rglob('*') if p.is_file()) + 1023) // 1024
         control = meta / 'control'
         control.write_text(f'''Package: {PACKAGE}
-Version: {version}-2
+Version: {version}-3
 Section: net
 Priority: optional
 Architecture: amd64

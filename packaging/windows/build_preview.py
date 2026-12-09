@@ -23,6 +23,7 @@ MODULES = ('__init__', 'countries_data', 'country', 'enforcement', 'feeds', 'gui
            'review_wire', 'winpipe', 'windows_status')
 ASSETS = ('sentinel_banner.png', 'sentinel_icon.ico', 'sentinel_icon.png')
 RECIPE = ('desktop_entry.py', 'desktop.spec', 'installer.iss', 'INSTALL.md')
+DESKTOP_DOCS = {'LICENSE': 'LICENSE', 'EULA.txt': 'EULA.txt', 'README.txt': 'USER-GUIDE.md'}
 
 
 def plain_stat(path):
@@ -66,18 +67,21 @@ def digest(p):
         return hashlib.file_digest(stream, 'sha256').hexdigest()
 
 
-def verify_installer_bundle(root, tested, license_file, readme_file):
-    """Bind the preview installer payload to the exact previously tested bundle.
-
-    Only the two documented distribution text files may be added after smoke.
-    Never accept a newly measured executable/dependency inventory as the baseline.
-    """
-    if type(tested) is not dict or not tested or {'LICENSE', 'README.txt'} & tested.keys():
-        raise ValueError('invalid tested bundle inventory')
-    for item in (license_file, readme_file):
-        if not stat.S_ISREG(plain_stat(item).st_mode):
+def desktop_doc_hashes(stage):
+    result = {}
+    for name, source in DESKTOP_DOCS.items():
+        path = stage / source
+        if not stat.S_ISREG(plain_stat(path).st_mode):
             raise ValueError('expected plain distribution text file')
-    expected = {**tested, 'LICENSE': digest(license_file), 'README.txt': digest(readme_file)}
+        result[name] = digest(path)
+    return result
+
+
+def verify_installer_bundle(root, tested, stage):
+    """Bind the installer to the tested payload plus the exact distribution docs."""
+    if type(tested) is not dict or not tested or DESKTOP_DOCS.keys() & tested.keys():
+        raise ValueError('invalid tested bundle inventory')
+    expected = {**tested, **desktop_doc_hashes(stage)}
     if inventory(root) != expected:
         raise ValueError('installer bundle differs from tested payload')
     return expected
@@ -107,7 +111,8 @@ def stage(source, dest):
         copy_regular(source / rel, dest / rel)
     for name in RECIPE:
         copy_regular(source / 'packaging/windows' / name, dest / name)
-    copy_regular(source / 'LICENSE', dest / 'LICENSE')
+    for name in DESKTOP_DOCS.values():
+        copy_regular(source / name, dest / name)
     (dest / 'version.iss').write_text(f'#define AppVersion "{v}"\n', encoding='ascii')
     write_json(dest / 'source-manifest.json', {'version': v, 'mode': 'MONITOR_ONLY', 'files': inventory(dest)})
     return dest
@@ -164,11 +169,10 @@ def build(dest, compiler, notices):
     app = dest / 'bundle' / APP
     verify_x64_pe(app / (APP + '.exe'))
     frozen_inventory = inventory(app)
-    copy_regular(dest / 'LICENSE', app / 'LICENSE')
-    copy_regular(dest / 'INSTALL.md', app / 'README.txt')
+    for name, source in DESKTOP_DOCS.items():
+        copy_regular(dest / source, app / name)
     copy_status_notices(app, notices, notice_inventory)
-    expected = {**frozen_inventory, 'LICENSE': digest(dest / 'LICENSE'),
-                'README.txt': digest(dest / 'INSTALL.md'),
+    expected = {**frozen_inventory, **desktop_doc_hashes(dest),
                 **{f'ThirdPartyNotices/{rel}': sha for rel, sha in notice_inventory.items()}}
     app_inventory = inventory(app)
     if app_inventory != expected:

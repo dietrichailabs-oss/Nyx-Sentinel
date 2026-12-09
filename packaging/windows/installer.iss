@@ -21,6 +21,7 @@ UninstallDisplayIcon={app}\NyxSentinelPreview.exe
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
+LicenseFile=EULA.txt
 CloseApplications=yes
 RestartApplications=no
 UsePreviousAppDir=no
@@ -28,4 +29,5 @@ UsePreviousAppDir=no
 Source: "bundle\NyxSentinelPreview\*"; DestDir: "{app}"; Flags: recursesubdirs createallsubdirs ignoreversion
 [Icons]
 Name: "{group}\Nyx Sentinel Preview"; Filename: "{app}\NyxSentinelPreview.exe"
+Name: "{group}\Nyx Sentinel User Guide"; Filename: "{app}\README.txt"
 ; No Run, Registry, Services, scheduled tasks, auto-start or uninstall data deletion.

@@ -43,7 +43,7 @@ def main():
         fields = call(['dpkg-deb', '-f', first]).stdout
         assert 'Package: nyx-sentinel-preview\n' in fields and 'Architecture: amd64\n' in fields
         assert 'Depends: python3 (>= 3.11), python3-tk, python3-psutil (>= 5.9), iproute2\n' in fields
-        assert f'Version: {VERSION}-2\n' in fields
+        assert f'Version: {VERSION}-3\n' in fields
         print('PASS 2: explicit distro dependencies; no maintainer scripts or triggers')
         result = subprocess.run(['dpkg-deb', '--fsys-tarfile', str(first)], capture_output=True, check=True, timeout=15)
         with tarfile.open(fileobj=io.BytesIO(result.stdout)) as tar:
@@ -57,6 +57,9 @@ def main():
             assert {m.name.lstrip('./') for m in members if m.isfile() and m.mode & 0o111} == {'usr/bin/nyx-sentinel-preview'}
         print('PASS 3: root-owned normal files, restricted payload, no native/service executable or special mode')
         stage = work / 'stage'; call(['dpkg-deb', '-x', first, stage])
+        doc = stage / 'usr/share/doc' / PACKAGE
+        for source, packaged in (('EULA.txt', 'EULA.txt'), ('LICENSE', 'LICENSE'), ('USER-GUIDE.md', 'README.md')):
+            assert (ROOT / source).read_bytes() == (doc / packaged).read_bytes()
         launcher = stage / 'usr/bin' / PACKAGE
         desktop = stage / 'usr/share/applications' / (PACKAGE + '.desktop')
         assert 'Exec=/usr/bin/nyx-sentinel-preview gui' in desktop.read_text()
@@ -75,7 +78,7 @@ def main():
         assert denied.returncode != 0 and 'regular user' in denied.stderr
         print('PASS 5: actual launcher rejects root invocation')
         help_result = child([launcher, '--help'])
-        assert 'engineering preview' in help_result.stdout and 'policy-preview' in help_result.stdout
+        assert 'engineering preview' in help_result.stdout and 'policy-preview' in help_result.stdout and 'lab-desktop' not in help_result.stdout
         fixture = home / 'test.cidr'; fixture.write_text('8.8.8.0/24\n'); fixture.chmod(0o644)
         check = json.loads(child([launcher, 'inspect', fixture]).stdout)
         assert check['status'] == 'validated; NOT enforced' and check['records'] == 1

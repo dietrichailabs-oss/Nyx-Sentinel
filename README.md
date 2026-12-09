@@ -8,12 +8,26 @@ to PeerGuardian and PeerBlock. It is being built to combine recognizable IP
 blocking, **country-IP blocking**, live socket observations, modern OS
 firewalls, and a polished unified desktop interface on Windows and Linux.
 
-> **Important:** This is an engineering preview, NOT a firewall or public
-> release candidate. **The desktop application does not activate firewall rules.**
-> Native isolated-lab adapter source is under development and has not passed real
-> traffic tests. OS socket
-> observations and threat-list matches do not prove an attack. Never use
-> this version as your only security protection.
+> **Engineering preview.** The normal Windows and Linux desktop packages are
+> monitor-only. The separate Linux lab has verified temporary blocking and
+> rollback in an isolated environment. Full-country enforcement in the
+> installed Windows app and production Linux enforcement are not available.
+
+## Quick start
+
+1. Install the package for your platform and open Nyx Sentinel as your normal
+   user. The [user guide](USER-GUIDE.md) covers Windows setup, the Linux DEB,
+   privacy controls, and uninstall.
+2. Open **Connections** to inspect live socket observations. These show what
+   the OS reports, not a firewall verdict.
+3. In **Country blocking**, type a country name or two-letter code, choose a
+   result, and download its list. **Stage** saves an inactive selection.
+4. Use **Policy draft** to review exceptions and backend capacity. Exported
+   drafts do not activate rules.
+
+[End-user license and preview notice](EULA.txt) · [MIT license](LICENSE) ·
+[Isolated Linux lab](docs/DESKTOP_NATIVE_LAB.md) ·
+[Release acceptance](docs/RELEASE_ACCEPTANCE.md)
 
 ## M0.2 dashboard
 

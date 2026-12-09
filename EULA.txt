@@ -1,0 +1,35 @@
+NYX SENTINEL
+End-User License and Engineering Preview Notice
+Dietrich AI Labs
+
+Nyx Sentinel's own code is made available under the MIT License reproduced
+below. This notice does not add restrictions to that license. Third-party
+components retain their own licenses and notices, where applicable.
+
+The regular engineering preview monitors local connections and prepares
+inactive rules. Downloading, staging, or matching an IP list does not block
+traffic. Separately identified isolated lab builds are for testing and
+do not enable production firewall protection. See the included user guide
+for supported features, privacy controls, and removal instructions.
+
+MIT License
+
+Copyright (c) 2026 Dietrich AI Labs
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

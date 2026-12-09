@@ -1,19 +1,22 @@
 name: Sentinel Windows desktop build and restricted-token smoke evidence
 on:
   push:
-    branches: [engineering/m0.17-native-ci]
+    branches: [engineering/m0.17-native-ci, engineering/release-acceptance]
     paths:
       - '.github/workflows/windows-desktop-build.yml'
       - 'packaging/windows/**'
       - 'nyx_sentinel/**'
       - 'pyproject.toml'
+      - 'EULA.txt'
+      - 'USER-GUIDE.md'
+      - 'LICENSE'
       - 'tools/windows_desktop_smoke.ps1'
       - 'tools/windows_status_hosted_*'
 permissions:
   contents: read
 jobs:
   desktop-bundle:
-    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push' && github.ref == 'refs/heads/engineering/m0.17-native-ci'
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.event_name == 'push' && (github.ref == 'refs/heads/engineering/m0.17-native-ci' || github.ref == 'refs/heads/engineering/release-acceptance')
     runs-on: windows-2022
     timeout-minutes: 20
     steps:
@@ -22,7 +25,7 @@ jobs:
           persist-credentials: false
       - uses: actions/setup-python@v5
         with:
-          python-version: '3.12'
+          python-version: '3.14.10'
           architecture: x64
       - name: Prepare explicit build-only dependency environment
         shell: pwsh
@@ -34,11 +37,11 @@ jobs:
           python -m venv "$root\venv"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           $py = "$root\venv\Scripts\python.exe"
-          & $py -m pip --isolated download --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest "$root\wheels" pyinstaller==6.11.1 pyinstaller-hooks-contrib==2024.10 psutil==6.1.1 altgraph==0.17.4 packaging==24.2 pefile==2023.2.7 pywin32-ctypes==0.2.3 setuptools==75.6.0
+          & $py -m pip --isolated download --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest "$root\wheels" pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.10 psutil==7.2.2 altgraph==0.17.4 packaging==24.2 pefile==2023.2.7 pywin32-ctypes==0.2.3 setuptools==75.6.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           New-Item -ItemType Directory -Path "$root\evidence" | Out-Null
           Get-ChildItem "$root\wheels" -File | Get-FileHash -Algorithm SHA256 | Select-Object Hash,@{n='File';e={Split-Path $_.Path -Leaf}} | ConvertTo-Json | Set-Content "$root\evidence\wheel-sha256.json"
-          & $py -m pip --isolated install --no-index --no-deps --find-links "$root\wheels" pyinstaller==6.11.1 pyinstaller-hooks-contrib==2024.10 psutil==6.1.1 altgraph==0.17.4 packaging==24.2 pefile==2023.2.7 pywin32-ctypes==0.2.3 setuptools==75.6.0
+          & $py -m pip --isolated install --no-index --no-deps --find-links "$root\wheels" pyinstaller==6.22.3 pyinstaller-hooks-contrib==2026.10 psutil==7.2.2 altgraph==0.17.4 packaging==24.2 pefile==2023.2.7 pywin32-ctypes==0.2.3 setuptools==75.6.0
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           & $py -m pip check
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -102,12 +105,13 @@ jobs:
           $compilerHash = (Get-FileHash -LiteralPath $compiler -Algorithm SHA256).Hash
           $app = "$stage\bundle\NyxSentinelPreview"
           Copy-Item -LiteralPath "$stage\LICENSE" -Destination "$app\LICENSE"
-          Copy-Item -LiteralPath "$stage\INSTALL.md" -Destination "$app\README.txt"
+          Copy-Item -LiteralPath "$stage\EULA.txt" -Destination "$app\EULA.txt"
+          Copy-Item -LiteralPath "$stage\USER-GUIDE.md" -Destination "$app\README.txt"
           $py = "$root\venv\Scripts\python.exe"
           # Bind the compiler input to the exact earlier restricted-runtime inventory,
-          # allowing only the two explicitly added distribution text files.
-          $verifyBundle = "import runpy,sys,json; from pathlib import Path; m=runpy.run_path(sys.argv[1]); tested=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8-sig'))['files']; m['verify_installer_bundle'](Path(sys.argv[2]),tested,Path(sys.argv[4]),Path(sys.argv[5]))"
-          & $py -I -c $verifyBundle packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json" "$stage/LICENSE" "$stage/INSTALL.md"
+          # allowing only the exact distribution text files.
+          $verifyBundle = "import runpy,sys,json; from pathlib import Path; m=runpy.run_path(sys.argv[1]); tested=json.loads(Path(sys.argv[3]).read_text(encoding='utf-8-sig'))['files']; m['verify_installer_bundle'](Path(sys.argv[2]),tested,Path(sys.argv[4]))"
+          & $py -I -c $verifyBundle packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json" "$stage"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           # Hosted preview lifecycle only. The distribution build still requires reviewed
           # third-party notices, signing, and independent native acceptance.
@@ -151,14 +155,17 @@ jobs:
           $compileReceipt = Get-Content "$root/evidence/installer-compile.json" -Raw | ConvertFrom-Json
           $runtimeReceipt = Get-Content "$root/evidence/installer-lifecycle.json" -Raw | ConvertFrom-Json
           if ($runtimeReceipt.status -ne 'PASS' -or $runtimeReceipt.source_commit -cne $env:GITHUB_SHA -or $compileReceipt.source_commit -cne $env:GITHUB_SHA -or $runtimeReceipt.installer_sha256 -cne $compileReceipt.installer_sha256 -or (Get-FileHash -LiteralPath $installer.FullName -Algorithm SHA256).Hash -cne $compileReceipt.installer_sha256) { throw 'Installer compile/runtime identity mismatch' }
-          & $py -I -c $verifyBundle packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json" "$stage/LICENSE" "$stage/INSTALL.md"
+          & $py -I -c $verifyBundle packaging/windows/build_preview.py $app "$root/evidence/bundle-inventory.json" "$stage"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           Write-Output 'Tested bundle and exact compiled installer identity bound across installation PASS'
+          Get-Content "$root/evidence/installer-lifecycle.json"
+          Write-Output 'EULA and user guide matched the source digests in the installed payload'
           Write-Output 'Synthetic desktop notice included in exact installed inventory; redistribution BLOCKED'
           # No installer or bundle binary is retained in the CI artifact.
           Remove-Item -LiteralPath $installer.FullName -Force
           if (Test-Path -LiteralPath $installer.FullName) { throw 'Installer disposal unconfirmed' }
       - name: Build exact production-identity status-only service separately from GUI
+        if: github.ref == 'refs/heads/engineering/m0.17-native-ci'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -178,6 +185,7 @@ jobs:
           Write-Output 'Synthetic status notice bound to package inventory; redistribution BLOCKED'
           Copy-Item -LiteralPath "$root/service-dist/status-service-build.json" -Destination "$root/evidence/status-service-build.json"
       - name: Provision exact production-identity service on disposable hosted Windows only
+        if: github.ref == 'refs/heads/engineering/m0.17-native-ci'
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
@@ -185,7 +193,7 @@ jobs:
           $root = Join-Path $env:RUNNER_TEMP 'sentinel-desktop'
           & ./tools/windows_status_hosted_smoke.ps1 -ProductionIdentity -ExpectedInventory "$root/evidence/status-service-build.json" -ServiceBundle "$root/service-dist/NyxSentinelStatus" -AdminBundle "$root/service-dist/status-admin" -DesktopExe "$root/stage/bundle/NyxSentinelPreview/NyxSentinelPreview.exe" -Scratch "$root/native-status-scratch" -Evidence "$root/evidence/native-status-fixture.json" -ClientEvidence "$root/evidence/native-status-client.json"
       - name: Retain hashes and build evidence only
-        if: always()
+        if: always() && github.ref == 'refs/heads/engineering/m0.17-native-ci'
         uses: actions/upload-artifact@v4
         with:
           name: windows-desktop-build-evidence

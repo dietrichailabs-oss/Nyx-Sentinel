@@ -56,26 +56,30 @@ class WindowsStagingTests(unittest.TestCase):
         bundle.mkdir()
         (bundle / 'app.exe').write_bytes(b'tested executable')
         tested = build.inventory(bundle)
-        license_file = self.root / 'license'
-        readme = self.root / 'readme'
-        license_file.write_bytes(b'license')
-        readme.write_bytes(b'readme')
-        (bundle / 'LICENSE').write_bytes(license_file.read_bytes())
-        (bundle / 'README.txt').write_bytes(readme.read_bytes())
-        self.assertEqual(build.verify_installer_bundle(bundle, tested, license_file, readme),
-                         build.inventory(bundle))
-        for name in ('app.exe', 'README.txt'):
+        stage = build.stage(ROOT, self.root / 'stage')
+        for name, source in build.DESKTOP_DOCS.items():
+            (bundle / name).write_bytes((stage / source).read_bytes())
+        self.assertEqual(build.verify_installer_bundle(bundle, tested, stage), build.inventory(bundle))
+        for name in ('app.exe', *build.DESKTOP_DOCS):
             item = bundle / name
             original = item.read_bytes()
             item.write_bytes(b'changed')
             with self.assertRaisesRegex(ValueError, 'differs from tested'):
-                build.verify_installer_bundle(bundle, tested, license_file, readme)
+                build.verify_installer_bundle(bundle, tested, stage)
             item.write_bytes(original)
         (bundle / 'extra.dll').write_bytes(b'unexpected')
         with self.assertRaisesRegex(ValueError, 'differs from tested'):
-            build.verify_installer_bundle(bundle, tested, license_file, readme)
+            build.verify_installer_bundle(bundle, tested, stage)
         with self.assertRaisesRegex(ValueError, 'invalid tested'):
-            build.verify_installer_bundle(bundle, {}, license_file, readme)
+            build.verify_installer_bundle(bundle, {}, stage)
+
+    def test_installer_license_and_user_guide_are_exact(self):
+        stage = build.stage(ROOT, self.root / 'stage')
+        self.assertTrue((stage / 'EULA.txt').read_bytes().endswith((stage / 'LICENSE').read_bytes()))
+        recipe = (stage / 'installer.iss').read_text(encoding='utf-8')
+        self.assertIn('LicenseFile=EULA.txt', recipe.splitlines())
+        self.assertIn('Nyx Sentinel User Guide', recipe)
+        self.assertIn('## Use the app', (stage / 'USER-GUIDE.md').read_text(encoding='utf-8'))
 
     def test_existing_stage_not_overwritten(self):
         dest = self.root / 'stage'

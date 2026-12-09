@@ -24,7 +24,8 @@ the exact notice hashes and NOT VERIFIED review status; it is not a license
 approval. Inspect
 `source-manifest.json`, the generated bundle, the PyInstaller analysis/archive
 inventory, and `build-manifest.json`. Verify all installed file hashes against
-the manifest. The script emits an unsigned installer only after the native
+the manifest. The EULA is shown by Setup. The installed README is the user guide and is
+also available from Start. The script emits an unsigned installer only after the native
 build succeeds; no successful build is claimed by source staging alone.
 
 On Linux, `python packaging/windows/build_preview.py /tmp/new-stage --stage-only`

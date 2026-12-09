@@ -1,0 +1,84 @@
+name: Sentinel Linux package acceptance
+on:
+  push:
+    branches: [engineering/release-acceptance]
+permissions:
+  contents: read
+jobs:
+  installed-preview-and-native-lab:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/release-acceptance'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Admit disposable host and prepare distro dependencies
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(uname -m)" = x86_64
+          sudo -n apt-get update -qq
+          sudo -n apt-get install -y --no-install-recommends python3-tk python3-psutil nftables iproute2 xvfb xauth
+      - name: Build exact DEBs and test preview payload without installing
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          old=4f436941fee001ddaed70629ff69f4911b6a697c
+          base="$RUNNER_TEMP/sentinel-prior-source"
+          out="$RUNNER_TEMP/sentinel-debs"
+          mkdir "$base"
+          git archive "$old" | tar -xf - -C "$base"
+          /usr/bin/python3 "$base/packaging/linux/build_deb.py" "$out/prior" --epoch "$(git show -s --format=%ct "$old")"
+          /usr/bin/python3 packaging/linux/build_deb.py "$out/candidate" --epoch "$(git show -s --format=%ct HEAD)"
+          /usr/bin/python3 packaging/linux/build_native_lab_deb.py "$out/candidate" --epoch "$(git show -s --format=%ct HEAD)"
+          sha256sum "$out"/candidate/*.deb
+          sudo -n /usr/bin/python3 -I -B tools/smoke_deb_preview.py
+      - name: Upgrade preview, verify installed desktop lab, and remove both packages
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          out="$RUNNER_TEMP/sentinel-debs"
+          preview=nyx-sentinel-preview
+          lab=nyx-sentinel-native-lab
+          labroot="/usr/lib/$lab"
+          docs="/usr/share/doc/$preview"
+          for pkg in "$preview" "$lab"; do
+            ! dpkg-query -W "$pkg" >/dev/null 2>&1
+            test ! -e "/usr/lib/$pkg"
+          done
+          cleanup() {
+            for pkg in "$lab" "$preview"; do
+              if dpkg-query -W "$pkg" >/dev/null 2>&1; then sudo -n dpkg --purge "$pkg"; fi
+            done
+          }
+          trap cleanup EXIT
+          sudo -n dpkg -i "$out"/prior/*_amd64.deb
+          test "$(dpkg-query -W -f='${Version}' "$preview")" = 0.0.18-2
+          sudo -n dpkg -i "$out"/candidate/*_amd64.deb
+          for pkg in "$preview" "$lab"; do
+            test "$(dpkg-query -W -f='${db:Status-Status}' "$pkg")" = installed
+            test -z "$(sudo -n dpkg --verify "$pkg")"
+            test -z "$(find "/usr/lib/$pkg" \( ! -user root -o -perm /022 -o -type l \) -print)"
+          done
+          cmp EULA.txt "$docs/EULA.txt"
+          cmp USER-GUIDE.md "$docs/README.md"
+          cmp LICENSE "$docs/LICENSE"
+          cmp EULA.txt "/usr/share/doc/$lab/EULA.txt"
+          grep -Fxq 'Exec=/usr/bin/nyx-sentinel-preview gui' "/usr/share/applications/$preview.desktop"
+          sudo -n -u nobody /usr/bin/nyx-sentinel-preview --help > "$out/installed-help.txt"
+          grep -q 'policy-preview' "$out/installed-help.txt"
+          ! grep -q 'lab-desktop' "$out/installed-help.txt"
+          sudo -n /bin/sh "$labroot/tools/linux_native_acceptance.sh" --authorized-disposable-host --desktop-authenticated | tee "$out/installed-lab.txt"
+          grep -q '"status": "ENGINEERING_DESKTOP_AUTH_PASS"' "$out/installed-lab.txt"
+          cleanup
+          trap - EXIT
+          for pkg in "$preview" "$lab"; do
+            ! dpkg-query -W "$pkg" >/dev/null 2>&1
+            test ! -e "/usr/lib/$pkg"
+            test ! -e "/usr/share/doc/$pkg"
+          done
+          test ! -e "/usr/bin/$preview"
+          test ! -e "/usr/share/applications/$preview.desktop"
+          echo LINUX_PREVIEW_UPGRADE_AND_INSTALLED_DESKTOP_LAB_PASS

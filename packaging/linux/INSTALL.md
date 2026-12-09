@@ -13,12 +13,13 @@ After explicit authorization, on a disposable target host, verify the exact
 artifact SHA-256 from the engineering manifest, then run:
 
 ```sh
-sudo apt install ./nyx-sentinel-preview_0.0.18-2_amd64.deb
+sudo apt install ./nyx-sentinel-preview_0.0.18-3_amd64.deb
 ```
 
 Launch as a regular user, never with sudo: `nyx-sentinel-preview` opens the GUI.
 `nyx-sentinel-preview --help` lists the offline CLI commands. The desktop menu
 entry is Nyx Sentinel (Engineering Preview). No service is started at login.
+The installed user guide and license are under /usr/share/doc/nyx-sentinel-preview.
 No automatic list download or activation is performed by the launcher.
 
 Removal: `sudo apt remove nyx-sentinel-preview`. The package intentionally has

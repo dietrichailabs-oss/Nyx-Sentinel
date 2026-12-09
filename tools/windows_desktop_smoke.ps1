@@ -8,7 +8,7 @@ param(
   [string]$LifecycleEvidence
 )
 $ErrorActionPreference = 'Stop'
-if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel' -or $env:GITHUB_REF -ne 'refs/heads/engineering/m0.17-native-ci' -or $env:GITHUB_EVENT_NAME -ne 'push') { throw 'Hosted engineering push required' }
+if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/m0.17-native-ci', 'refs/heads/engineering/release-acceptance') -or $env:GITHUB_EVENT_NAME -ne 'push') { throw 'Hosted engineering push required' }
 $exePath = (Resolve-Path -LiteralPath $Exe).Path
 if ((Split-Path $exePath -Leaf) -ne 'NyxSentinelPreview.exe' -or (Test-Path -LiteralPath $Scratch) -or (Test-Path -LiteralPath $Evidence)) { throw 'Unexpected smoke inputs' }
 $installMode = -not [string]::IsNullOrEmpty($Installer)

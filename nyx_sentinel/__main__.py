@@ -15,7 +15,7 @@ from .enforcement import build_plan, render_nft, render_wfp
 from .lab_control import load_approved_plan
 
 
-def build_parser():
+def build_parser(*, enable_native_desktop=True):
     p = argparse.ArgumentParser(prog="nyx-sentinel", description="Nyx Sentinel M0.17 engineering preview — no firewall enforcement")
     commands = p.add_subparsers(dest="command", required=True)
     inspect = commands.add_parser("inspect", help="validate local list without OS changes")
@@ -47,12 +47,13 @@ def build_parser():
 
     client.add_argument("--endpoint-plan", type=Path, help="Linux only: explicit local plan for observed coverage before review/cancel; requires --exercise-review")
 
-    desktop = commands.add_parser("lab-desktop", help="explicit isolated Linux native enforcement desktop")
-    desktop.add_argument("--isolated-lab", action="store_true", required=True)
-    desktop.add_argument("--review-directory", required=True)
-    desktop.add_argument("--client-gid", type=int, required=True)
-    desktop.add_argument("--approve-digest", required=True)
-    desktop.add_argument("--plan", type=Path, required=True)
+    if enable_native_desktop and sys.platform == "linux":
+        desktop = commands.add_parser("lab-desktop", help="explicit isolated Linux native enforcement desktop")
+        desktop.add_argument("--isolated-lab", action="store_true", required=True)
+        desktop.add_argument("--review-directory", required=True)
+        desktop.add_argument("--client-gid", type=int, required=True)
+        desktop.add_argument("--approve-digest", required=True)
+        desktop.add_argument("--plan", type=Path, required=True)
 
     country_inspect = commands.add_parser("country-inspect", help="inspect locally cached or offline country file")
     country_inspect.add_argument("code", help="two-letter ISO country code")
@@ -88,8 +89,8 @@ def build_parser():
     return p
 
 
-def run(argv=None) -> int:
-    args = build_parser().parse_args(argv)
+def run(argv=None, *, enable_native_desktop=True) -> int:
+    args = build_parser(enable_native_desktop=enable_native_desktop).parse_args(argv)
     try:
         if args.command in ("inspect", "lookup"):
             parsed = parse_list(args.file.read_bytes(), args.format)
