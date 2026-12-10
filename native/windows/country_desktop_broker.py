@@ -33,10 +33,10 @@ def confirmed_commit(raw, count, lease, conditions):
     if len(lines) <= idx:
         return False
     keys = extract_keys(raw, count)
-    group = re.fullmatch(r'WFP_GROUP_PROBE group_size=32 conditions=([1-9][0-9]{0,4}) filters=([1-9][0-9]{0,3}) '
+    group = re.fullmatch(r'WFP_GROUP_PROBE group_size=1 conditions=([1-9][0-9]{0,4}) filters=([1-9][0-9]{0,3}) '
                          r'install_ms=\d+ readback_ms=\d+ helper_private_bytes_before=\d+ helper_private_bytes_active=\d+ '
                          r'scope=DEDICATED_TEST_APP native_packet_equivalence=NOT_ESTABLISHED', lines[count+1])
-    if not group or int(group[1]) != conditions or int(group[2]) != count or lines[idx] != f'WFP_V2_COMMITTED {count} lease={lease}s':
+    if count != conditions or not group or int(group[1]) != conditions or int(group[2]) != count or lines[idx] != f'WFP_V2_COMMITTED {count} lease={lease}s':
         raise AdmissionError('exact app-scoped commit not confirmed')
     seen = set()
     for key, line in zip(keys.filters, lines[count+2:idx], strict=True):
@@ -85,7 +85,7 @@ class Worker:
         self.env = {'SystemRoot': str(system.parent), 'PATH': str(system)}
         with plan.open('rb') as data, self.output.open('xb') as out, self.errors.open('xb') as err:
             self.process = subprocess.Popen([str(root / HELPER), '--isolated-lab',
-                                             '--country-app-probe', str(root / COUNTRY_PEER_EXE)],
+                                             '--country-app-probe', str(root / COUNTRY_PEER_EXE), '--exact-prefixes'],
                                             stdin=data, stdout=out, stderr=err, cwd=system, env=self.env)
 
     def committed(self):
@@ -150,7 +150,7 @@ def main():
         handle, info = stack.enter_context(api.open_object(root / custody.PLAN_NAME, directory=False))
         api.check_custody(handle, directory=False)
         plan = custody.decode_plan(api.read_plan(handle, info))
-        filters, payload = country_app_payload(plan, args.approve_digest)
+        filters, payload = country_app_payload(plan, args.approve_digest, exact=True)
         # Keep records in protected scratch for independent recovery after interruption.
         scratch = Path(tempfile.mkdtemp(prefix='country-trial-', dir=root))
         with winpipe.listen(sid, country_lab=True, accept_timeout=30, session_timeout=8) as stream:

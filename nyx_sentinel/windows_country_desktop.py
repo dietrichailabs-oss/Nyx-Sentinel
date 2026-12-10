@@ -86,7 +86,7 @@ class WindowsCountryApproval:
             raise AdmissionError('launch the country lab dashboard as a regular Windows user')
         sid = winpipe.account_sid(winpipe._Api().process_sid())
         plan = load_approved_plan(path, digest)
-        country_app_payload(plan, digest)
+        country_app_payload(plan, digest, exact=True)
         return cls(sid, digest, plan.prefix_count, plan.lease_seconds)
 
 

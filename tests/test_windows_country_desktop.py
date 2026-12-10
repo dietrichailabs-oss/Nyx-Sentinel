@@ -131,11 +131,11 @@ class WindowsCountryDesktopTests(unittest.TestCase):
 
     def test_commit_requires_exact_scoped_order_and_known_keys(self):
         p = self.plan
-        count, _ = country_app_payload(p, p.digest)
+        count, _ = country_app_payload(p, p.digest, exact=True)
         keys = [f'{i+1:08x}-0000-0000-0000-000000000001' for i in range(count+1)]
         rows = [f'WFP_V2_SUBLAYER {keys[0]}']
         rows += [f'WFP_V2_FILTER_KEY {key}' for key in keys[1:]]
-        rows += [f'WFP_GROUP_PROBE group_size=32 conditions={p.prefix_count*2} filters={count} install_ms=1 '
+        rows += [f'WFP_GROUP_PROBE group_size=1 conditions={p.prefix_count*2} filters={count} install_ms=1 '
                  'readback_ms=2 helper_private_bytes_before=3 helper_private_bytes_active=4 '
                  'scope=DEDICATED_TEST_APP native_packet_equivalence=NOT_ESTABLISHED']
         rows += [f'WFP_V2_FILTER_READBACK {key} {i+1}' for i, key in enumerate(keys[1:])]
@@ -148,3 +148,5 @@ class WindowsCountryDesktopTests(unittest.TestCase):
 
         with self.assertRaises(AdmissionError):
             confirmed_commit(raw, count, p.lease_seconds, p.prefix_count*2+1)
+        with self.assertRaises(AdmissionError):
+            confirmed_commit(raw.replace(b'group_size=1', b'group_size=32'), count, p.lease_seconds, count)

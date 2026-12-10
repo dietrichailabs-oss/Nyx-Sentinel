@@ -104,7 +104,10 @@ def main():
     modes = p.add_mutually_exclusive_group()
     modes.add_argument('--country-app-probe', action='store_true', help='read-only scoped country known-key inventory')
     modes.add_argument('--grouping-probe', type=int, choices=(1, 32), help='read-only experimental known-key inventory')
+    p.add_argument('--exact-prefixes', action='store_true', help='inspect a desktop exact-prefix trial')
     a = p.parse_args()
+    if a.exact_prefixes and not a.country_app_probe:
+        p.error('--exact-prefixes requires --country-app-probe')
     if os.name != 'nt':
         raise RuntimeError('requires an isolated Windows lab')
     plan = load_approved_plan(a.plan, a.approve_digest)
@@ -112,7 +115,7 @@ def main():
     count = (plan.prefix_count * len(plan.directions) if a.grouping_probe is None
              else wfp_probe_filter_count(plan, a.grouping_probe))
     if a.country_app_probe:
-        count, _ = country_app_payload(plan, a.approve_digest)
+        count, _ = country_app_payload(plan, a.approve_digest, exact=a.exact_prefixes)
     keys = extract_keys(raw, count)
     observer = a.observer.resolve(strict=True)
     if observer.name.lower() != 'nyx-sentinel-wfp-inventory.exe':

@@ -327,11 +327,13 @@ static std::unique_ptr<FWP_BYTE_BLOB, WfpFree> approved_app_id(const wchar_t* pa
 }
 int wmain(int argc, wchar_t** argv) {
     try {
-        if ((argc != 2 && argc != 3 && argc != 4) || std::wstring(argv[1]) != L"--isolated-lab")
+        if ((argc < 2 || argc > 5) || std::wstring(argv[1]) != L"--isolated-lab")
             throw std::runtime_error("manual isolated-lab confirmation required");
-        const bool country = argc == 4 && std::wstring(argv[2]) == L"--country-app-probe";
-        if (argc == 4 && !country) throw std::runtime_error("unknown scoped trial mode");
-        unsigned group_size = country ? 32u : 1u;
+        const bool country = argc >= 4 && std::wstring(argv[2]) == L"--country-app-probe";
+        const bool exact = argc == 5 && std::wstring(argv[4]) == L"--exact-prefixes";
+        if ((argc >= 4 && !country) || (argc == 5 && !exact))
+            throw std::runtime_error("unknown scoped trial mode");
+        unsigned group_size = country && !exact ? 32u : 1u;
         const bool probe = argc >= 3;
         if (argc == 3) {
             const std::wstring mode(argv[2]);
@@ -429,7 +431,8 @@ int wmain(int argc, wchar_t** argv) {
 // No filter, sublayer, provider, callout or firewall writes.
 int main(int argc, char** argv) {
     try {
-        const bool capacity = argc == 2 && std::string(argv[1]) == "--validate-country-payload";
+        const bool exact = argc == 2 && std::string(argv[1]) == "--validate-country-exact";
+        const bool capacity = exact || (argc == 2 && std::string(argv[1]) == "--validate-country-payload");
         if (argc != 1 && !capacity) throw std::runtime_error("unknown read-only mode");
         WSADATA wsa{};
         if (WSAStartup(MAKEWORD(2,2), &wsa) != 0) throw std::runtime_error("WSAStartup");
@@ -438,7 +441,8 @@ int main(int argc, char** argv) {
             FWP_BYTE_BLOB app{3, identity}; // Synthetic, never handed to the engine.
             unsigned lease = 0;
             size_t count = 0;
-            const auto rules = parse_rules(std::cin, true, 32, &app, lease, count);
+            const auto rules = parse_rules(std::cin, true, exact ? 1u : 32u, &app, lease, count);
+            if (exact && rules.size() != count) throw std::runtime_error("exact prefix count mismatch");
             const GUID dummy{};
             for (const auto& rule : rules)
                 with_rule_filter(dummy, rule, [&](FWPM_FILTER0& filter) {

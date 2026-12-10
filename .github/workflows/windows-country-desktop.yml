@@ -27,3 +27,20 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Drive desktop Apply and Stop without launching or editing a firewall
         run: python -m tools.smoke_windows_country_desktop
+      - name: Compile production-shaped lab helper and nonmutating native parser
+        shell: pwsh
+        run: |
+          $build = Join-Path $env:RUNNER_TEMP 'nyx-country-exact'
+          cmake -S native/windows -B $build -G "Visual Studio 17 2022" -A x64
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          cmake --build $build --config Release --target nyx-sentinel-wfp-trial nyx-sentinel-wfp-inventory nyx-sentinel-wfp-readonly
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $inputFile = Join-Path $build 'fixture.txt'
+          python -m nyx_sentinel.windows_country_fixture $inputFile --native-input
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $result = Get-Content $inputFile | & (Join-Path $build 'Release/nyx-sentinel-wfp-readonly.exe') --validate-country-exact
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $result
+          if ($result -cne 'WFP_COUNTRY_CAPACITY_READ_ONLY conditions=8 filters=8 engine_opened=NO native_classification=NOT_RUN') {
+            throw 'Exact scoped fixture did not construct eight independent filters'
+          }

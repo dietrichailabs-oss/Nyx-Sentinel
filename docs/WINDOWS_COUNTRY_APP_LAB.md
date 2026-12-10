@@ -88,3 +88,59 @@ Off requires a separate observer to confirm all known objects are absent.
 Unconfirmed requires independent recovery checks before another run. The
 broker retains its transcript in the protected lab directory. Physical packet
 evidence still follows the test matrix above.
+
+### First live dashboard test
+
+The dashboard now uses **one remote prefix per filter**, with the dedicated
+test application identity as the other condition. It refuses plans over 4,096
+directional filters. The grouped country-scale constructor stays a separate
+experiment. It is not a supported way to turn large country lists on from the
+dashboard. Do not use the previous dashboard bundle for this exact-prefix test.
+
+1. Use two x64 Windows guests on a **private** Hyper-V switch (no uplink,
+   gateway, NAT, or bridged adapter). Keep management on the Hyper-V console.
+   On the isolated adapter of the DUT guest use `45.100.45.10/24` and
+   `2606:4700:45::10/64`. On the peer use `45.100.45.21/24`,
+   `45.100.45.25/24` and `45.100.45.23/24`, plus
+   `2606:4700:45::21/64`, `2606:4700:45::25/64` and
+   `2606:4700:45::23/64`. Never assign these pairs on an Internet-connected
+   interface. The `.23` and `::23` aliases are excluded controls.
+2. From the bundle's verified source copy run
+   `python -m nyx_sentinel.windows_country_fixture approved-plan.json`.
+   It writes the reproducible four-host, eight-filter fixture and prints its
+   semantic digest. Provision the protected plan and binaries as above. Launch
+   the ordinary dashboard first and start the one-shot SYSTEM broker just
+   before clicking Apply, since the broker's client wait is 30 seconds.
+3. Check delivery **before Apply**, while the dashboard says **Active**, and
+   after **Stop** says **Off**. For outbound use the pinned executable from its
+   protected path on DUT as sender and the peer as receiver. For inbound use
+   the pinned executable on DUT as receiver. Execute the protected DUT probe
+   from the separately authorized administrator console, not from the ordinary
+   dashboard account. Use fresh nonces for each receiver-first test. A baseline
+   failure stops the test. Never turn off the guest firewall to force a pass.
+4. For each family, direction, and protocol, check delivery at both test
+   addresses and the excluded control. Test traffic must fail to reach the
+   receiver during Active, while the control still delivers. Repeat with the
+   same executable bytes at a different absolute path on DUT to check app
+   isolation. Use new connections, and split cases across new one-shot
+   sessions as needed to stay inside each lease. Save both endpoints' output,
+   the dashboard state, and the protected trial log. An ambiguous result is
+   not a pass. For a separate known-key snapshot after Stop use the
+   `inspect_crash` command above with both `--country-app-probe` and
+   `--exact-prefixes`.
+
+Example first outbound IPv4 case, before Apply. Run the receiver on the peer:
+
+```powershell
+.\nyx-sentinel-country-test-peer.exe receive tcp --local 45.100.45.21 --peer 45.100.45.10 --port 47836 --nonce 5dda4d28f8914b59bc519dcfad33aa01 --timeout 20 --isolated-lab
+```
+
+After the peer prints `READY`, run this on DUT from the protected folder:
+
+```powershell
+.\nyx-sentinel-country-test-peer.exe send tcp --local 45.100.45.10 --peer 45.100.45.21 --port 47836 --nonce 5dda4d28f8914b59bc519dcfad33aa01 --timeout 3 --isolated-lab
+```
+
+Only the receiver's `DELIVERED` proves baseline delivery. For repeat runs use
+fresh values from `[guid]::NewGuid().ToString('N')` and use the same value on
+both sides for that pair.

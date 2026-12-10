@@ -40,6 +40,8 @@ class CountryAppTests(unittest.TestCase):
         count, stream = country_app_payload(approved, approved.digest)
         self.assertEqual(count, 314)
         self.assertEqual(len(stream.splitlines()), 10001)
+        with self.assertRaisesRegex(ListError, 'filter budget'):
+            country_app_payload(approved, approved.digest, exact=True)
 
     def test_country_threshold_is_fail_closed_without_partial_policy(self):
         raw = b'\n'.join(f'45.{100+i//32768}.{(i//128)%256}.{(i%128)*2}/32'.encode()

@@ -14,7 +14,7 @@ COUNTRY_MAX_LEASE = 60
 COUNTRY_PEER_EXE = 'nyx-sentinel-country-test-peer.exe'
 
 
-def country_app_payload(plan, approved_digest):
+def country_app_payload(plan, approved_digest, *, exact=False):
     validate_plan(plan)
     if (type(approved_digest) is not str or not approved_digest.isascii()
             or not compare_digest(plan.digest, approved_digest)):
@@ -22,8 +22,9 @@ def country_app_payload(plan, approved_digest):
     count = plan.prefix_count * len(plan.directions)
     if not 1 <= count <= COUNTRY_CONDITION_LIMIT or plan.lease_seconds > COUNTRY_MAX_LEASE:
         raise ListError('dedicated-app lab condition or lease budget exceeded')
+    group_size = 1 if exact else COUNTRY_GROUP_SIZE
     filters = len(plan.directions) * sum(
-        (len(nets) + COUNTRY_GROUP_SIZE - 1) // COUNTRY_GROUP_SIZE
+        (len(nets) + group_size - 1) // group_size
         for nets in (plan.ipv4, plan.ipv6))
     if not 1 <= filters <= MAX_WINDOWS_FILTERS:
         raise ListError('dedicated-app lab filter budget exceeded')
