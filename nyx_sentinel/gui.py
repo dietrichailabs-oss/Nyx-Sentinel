@@ -9,6 +9,7 @@ from pathlib import Path
 from queue import Empty, SimpleQueue
 from threading import Thread
 from importlib.resources import files
+from itertools import islice
 import sys
 import tkinter as tk
 from unicodedata import combining, normalize
@@ -127,6 +128,7 @@ class Dashboard:
         self.stat_blocks = tk.StringVar(value="—")
         self.shell = None
         self.table = None
+        self._rendered_rows = None
         self.graph = None
         self.country_status = None
         self.country_preview = None
@@ -170,6 +172,7 @@ class Dashboard:
             child.destroy()
         self.root.configure(bg=p["base"])
         self.table = None
+        self._rendered_rows = None
         self.graph = None
         self.country_choice = None
         self.country_staged_list = None
@@ -952,11 +955,14 @@ class Dashboard:
                 fresh_rows = []
                 current = set()
                 matches_now = 0
+                indicators = {}  # One lookup per distinct remote in this snapshot.
                 for obs in observations[:4000]:
                     key = (obs.family, obs.protocol, obs.local_ip, obs.local_port,
                            obs.remote_ip, obs.remote_port, obs.state, obs.pid)
                     current.add(key)
-                    indicator = self._indicator(obs.remote_ip)
+                    if obs.remote_ip not in indicators:
+                        indicators[obs.remote_ip] = self._indicator(obs.remote_ip)
+                    indicator = indicators[obs.remote_ip]
                     if indicator.startswith("Country:") or indicator.startswith("List:"):
                         matches_now += 1
                     if obs.remote_ip in bursts:
@@ -994,13 +1000,20 @@ class Dashboard:
         if not table or not table.winfo_exists():
             return
         target = self.search_var.get().casefold().strip() if self.page == "connections" else ""
-        rows = list(self.history)
+        candidates = reversed(self.history)
         if target:
-            rows = [row for row in rows if target in " ".join(row).casefold()]
-        table.delete(*table.get_children())
-        for row in reversed(rows[-350 if self.page in ("connections", "history") else -12:]):
+            candidates = (row for row in candidates if target in " ".join(row).casefold())
+        rows = tuple(islice(candidates, 350 if self.page in ("connections", "history") else 12))
+        if rows == self._rendered_rows:
+            return
+        self._rendered_rows = None
+        children = table.get_children()
+        if children:
+            table.delete(*children)
+        for row in rows:
             table.insert("", "end", values=row,
                          tags=("match",) if any(x in row[-1] for x in ("Country:", "List:", "frequency only")) else ())
+        self._rendered_rows = rows
 
     def _draw_graph(self):
         chart = self.graph

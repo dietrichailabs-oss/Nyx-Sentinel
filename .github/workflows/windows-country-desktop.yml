@@ -25,6 +25,8 @@ jobs:
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           python -m unittest discover -s tests -p test_wfp*.py -q
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p test_desktop_refresh.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Drive desktop Apply and Stop without launching or editing a firewall
         run: python -m tools.smoke_windows_country_desktop
       - name: Compile production-shaped lab helper and nonmutating native parser

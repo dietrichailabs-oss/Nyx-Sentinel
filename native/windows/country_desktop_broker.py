@@ -76,6 +76,7 @@ class Worker:
         self.errors = scratch / 'error.log'
         self._closed = False
         self._verified = False
+        self._commit_confirmed = False
         self.process = None
         check_guest(system)
         plan = scratch / 'approved-input'
@@ -89,7 +90,14 @@ class Worker:
                                             stdin=data, stdout=out, stderr=err, cwd=system, env=self.env)
 
     def committed(self):
-        return not self.finished() and confirmed_commit(bounded_read(self.output), self.filters, self.lease, self.conditions)
+        if self.finished():
+            return False
+        if not self._commit_confirmed:
+            # The owned process appends to the protected transcript. Parse the
+            # immutable commit record once, but continue checking child liveness.
+            self._commit_confirmed = confirmed_commit(
+                bounded_read(self.output), self.filters, self.lease, self.conditions)
+        return self._commit_confirmed and not self.finished()
 
     def finished(self):
         return self.process.poll() is not None
