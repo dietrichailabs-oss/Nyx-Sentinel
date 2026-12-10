@@ -263,8 +263,7 @@ static void with_rule_filter(const GUID& sublayer, const Rule& rule, Visitor vis
 }
 static std::vector<Rule> parse_rules(std::istream& input, bool country, unsigned group_size,
         const FWP_BYTE_BLOB* app, unsigned& lease, size_t& condition_count) {
-    if (country != (app != nullptr) || (group_size != 1 && group_size != 32) ||
-        (country && group_size != 32))
+    if (country != (app != nullptr) || (group_size != 1 && group_size != 32))
         throw std::runtime_error("invalid scoped group construction");
     // Only the independent app-scoped experiment has a larger address
     // budget. Never accept its stream on an unscoped filter path.
