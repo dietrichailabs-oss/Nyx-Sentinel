@@ -59,3 +59,32 @@ run the mutating helper on hosted CI or a live dev rig.
 This cannot qualify Windows host-wide country enforcement. Scope removal,
 service and UI authorization, resource and recovery limits, and physical
 Windows 10/11 packet equivalence are still separate gates.
+
+## Integrated dashboard path
+
+This is a separate source-launched engineering dashboard, not a feature in the
+regular Windows installer. It uses a distinct authenticated local pipe. The
+ordinary account cannot activate a different policy or pass executable paths to
+the privileged broker.
+
+Inside the approved isolated Hyper-V guest, prepare an admin-maintained direct
+`NyxSentinelCountryLab` folder under Program Files. Its protected owner and ACL
+and those of `approved-plan.json` and the three binaries must match the
+administrator/SYSTEM-only custody checks. Use trusted protected source and
+Python to start the broker as SYSTEM in the guest, using
+`python -m native.windows.country_desktop_broker` with
+`--isolated-hyperv-lab --client-sid SID --approve-digest HASH` and the pinned
+`--helper-sha256`, `--observer-sha256`, and `--peer-sha256` hashes. No process
+is installed, started at sign-in, or elevated by the dashboard. The broker
+refuses hosted runners, non-Hyper-V machines and guests with default routes.
+An operator still verifies the private switch and independent recovery access.
+
+In the same guest, the approved ordinary account can open the lab dashboard
+with `python -m nyx_sentinel windows-country-desktop --isolated-hyperv-lab
+--plan PATH --approve-digest HASH` using an independently readable copy of the
+same plan. The dashboard can request one Apply and Stop against that broker.
+Active means exact installation was reported, not that any packet was blocked.
+Off requires a separate observer to confirm all known objects are absent.
+Unconfirmed requires independent recovery checks before another run. The
+broker retains its transcript in the protected lab directory. Physical packet
+evidence still follows the test matrix above.

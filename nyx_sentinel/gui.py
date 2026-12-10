@@ -58,7 +58,7 @@ def _country_label(code: str) -> str:
 
 
 class Dashboard:
-    def __init__(self, root: tk.Tk, *, review_endpoint=None, native_lab=None):
+    def __init__(self, root: tk.Tk, *, review_endpoint=None, native_lab=None, windows_lab=None):
         self.root = root
         self.root.title("Nyx Sentinel   |   Project Resurrection")
         self.root.geometry("1240x790")
@@ -78,6 +78,11 @@ class Dashboard:
         if native_lab is not None:
             from .native_desktop import DesktopTrial
             self.native_trial = DesktopTrial(native_lab)
+        if windows_lab is not None:
+            if self.native_trial is not None:
+                raise ValueError("choose one isolated lab mode")
+            from .windows_country_desktop import WindowsDesktopTrial
+            self.native_trial = WindowsDesktopTrial(windows_lab)
         self.native_status = tk.StringVar()
         self.page = "native" if self.native_trial else "overview"
         self.poll_id = None
@@ -269,14 +274,17 @@ class Dashboard:
 
     def _native_page(self):
         approval = self.native_trial.approval
-        self._page_header("Isolated Linux blocking",
-                          "Apply one administrator-approved policy in a disposable Linux lab. "
-                          "Staging a country or changing the draft does not change this policy.")
+        title = getattr(self.native_trial, "title", "Isolated Linux blocking")
+        description = getattr(self.native_trial, "description",
+                              "Apply one administrator-approved policy in a disposable Linux lab. "
+                              "Staging a country or changing the draft does not change this policy.")
+        self._page_header(title, description)
         panel = self._panel(self.main)
         panel.pack(fill="x")
         self._tk_label(panel, f"{approval.count:,} effective prefixes · {approval.lease_seconds}s maximum lease",
                        size=12, bold=True).pack(anchor="w")
-        self._tk_label(panel, approval.endpoint.digest, color="muted", wraplength=670,
+        digest = approval.digest if hasattr(approval, "digest") else approval.endpoint.digest
+        self._tk_label(panel, digest, color="muted", wraplength=670,
                        justify="left").pack(anchor="w", pady=(5, 15))
         self.native_apply_button = self._button(panel, "Apply reviewed policy", self._apply_native, primary=True)
         self.native_apply_button.pack(anchor="w", pady=4)
@@ -1205,7 +1213,7 @@ class PolicyDraftWindow:
             self.window.after_cancel(self.poll_id)
         self.window.destroy()
 
-def launch(*, review_endpoint=None, native_lab=None):
+def launch(*, review_endpoint=None, native_lab=None, windows_lab=None):
     root = tk.Tk()
-    Dashboard(root, review_endpoint=review_endpoint, native_lab=native_lab)
+    Dashboard(root, review_endpoint=review_endpoint, native_lab=native_lab, windows_lab=windows_lab)
     root.mainloop()

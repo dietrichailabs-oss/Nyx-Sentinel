@@ -1,0 +1,29 @@
+name: Windows country lab desktop integration
+on:
+  push:
+    branches: [engineering/windows-country-desktop]
+permissions:
+  contents: read
+jobs:
+  integration:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/windows-country-desktop'
+    runs-on: windows-2022
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Test Windows protocol and unchanged monitor-only staging
+        run: |
+          python -m pip --isolated install --only-binary=:all: --no-deps psutil==7.2.2
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p test_windows*.py -v
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          python -m unittest discover -s tests -p test_wfp*.py -q
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      - name: Drive desktop Apply and Stop without launching or editing a firewall
+        run: python -m tools.smoke_windows_country_desktop

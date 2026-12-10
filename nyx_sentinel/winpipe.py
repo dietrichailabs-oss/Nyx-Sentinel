@@ -16,6 +16,15 @@ from contextlib import contextmanager
 from .review_wire import AdmissionError, MAX_MESSAGE
 
 PIPE_NAME = r'\\.\pipe\DietrichAI.NyxSentinel.Review.v1'
+COUNTRY_LAB_PIPE = r'\\.\pipe\DietrichAI.NyxSentinel.CountryLab.v1'
+
+
+def _pipe_name(country_lab):
+    if type(country_lab) is not bool:
+        raise AdmissionError('invalid fixed endpoint selector')
+    return COUNTRY_LAB_PIPE if country_lab else PIPE_NAME
+
+
 SYSTEM_SID = 'S-1-5-18'
 # READ_CONTROL | SYNCHRONIZE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES
 # | READ_DATA | WRITE_DATA. Win32 CreateFileW can request READ_ATTRIBUTES
@@ -270,7 +279,8 @@ class _Stream:
 
 
 @contextmanager
-def listen(sid, *, accept_timeout=15, session_timeout=2, stop_event=None):
+def listen(sid, *, accept_timeout=15, session_timeout=2, stop_event=None, country_lab=False):
+    name = _pipe_name(country_lab)
     sid = account_sid(sid)
     _check_stop(stop_event)
     _deadline(session_timeout)
@@ -287,7 +297,7 @@ def listen(sid, *, accept_timeout=15, session_timeout=2, stop_event=None):
     try:
         sa = _SecurityAttributes(C.sizeof(_SecurityAttributes), sd, False)
         # Duplex + first instance. Byte stream, NOWAIT, reject remote, max 1.
-        handle = api.checked_handle(api.CreateNamedPipeW(PIPE_NAME, 0x80003, 0x9, 1, 8192, 8192, 0, C.byref(sa)))
+        handle = api.checked_handle(api.CreateNamedPipeW(name, 0x80003, 0x9, 1, 8192, 8192, 0, C.byref(sa)))
     finally:
         api.LocalFree(sd)
     try:
@@ -317,7 +327,8 @@ def listen(sid, *, accept_timeout=15, session_timeout=2, stop_event=None):
 
 
 @contextmanager
-def connect(sid, *, timeout=1.5):
+def connect(sid, *, timeout=1.5, country_lab=False):
+    name = _pipe_name(country_lab)
     sid = account_sid(sid)
     end = _deadline(timeout, 1.5)
     api = _Api()
@@ -326,7 +337,7 @@ def connect(sid, *, timeout=1.5):
     # OPEN_EXISTING; identification-level SQOS, static context. No generic
     # write, handle inheritance, retry, alternate server or remote pipe name.
     handle = _permission_call(PipeOpenPermissionError, lambda: api.checked_handle(
-        api.CreateFileW(PIPE_NAME, CLIENT_ACCESS, 0, None, 3, 0x110000, None)))
+        api.CreateFileW(name, CLIENT_ACCESS, 0, None, 3, 0x110000, None)))
     try:
         _permission_call(PipeAclPermissionError, api.authenticate_pipe, handle, sid)
         mode = W.DWORD(1) # byte read mode + PIPE_NOWAIT

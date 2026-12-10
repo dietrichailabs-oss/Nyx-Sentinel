@@ -55,6 +55,12 @@ def build_parser(*, enable_native_desktop=True):
         desktop.add_argument("--approve-digest", required=True)
         desktop.add_argument("--plan", type=Path, required=True)
 
+    if enable_native_desktop and sys.platform == "win32":
+        win_lab = commands.add_parser("windows-country-desktop", help="explicit Windows test-app blocking dashboard")
+        win_lab.add_argument("--isolated-hyperv-lab", action="store_true", required=True)
+        win_lab.add_argument("--plan", type=Path, required=True)
+        win_lab.add_argument("--approve-digest", required=True)
+
     country_inspect = commands.add_parser("country-inspect", help="inspect locally cached or offline country file")
     country_inspect.add_argument("code", help="two-letter ISO country code")
     country_inspect.add_argument("--file", type=Path, help="offline ipverse JSON fixture")
@@ -152,6 +158,10 @@ def run(argv=None, *, enable_native_desktop=True) -> int:
             print(json.dumps({"status": "VALIDATED INACTIVE PLAN", "backend": args.backend,
                               "sha256": plan.digest, "prefixes": plan.prefix_count,
                               "lease_seconds": plan.lease_seconds, "traffic_verified": False}, indent=2))
+        elif args.command == "windows-country-desktop":
+            from .gui import launch
+            from .windows_country_desktop import WindowsCountryApproval
+            launch(windows_lab=WindowsCountryApproval.load(args.plan, args.approve_digest))
         elif args.command == "lab-desktop":
             from .gui import launch
             from .native_desktop import NativeDesktopApproval
