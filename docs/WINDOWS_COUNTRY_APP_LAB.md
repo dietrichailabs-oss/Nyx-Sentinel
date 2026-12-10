@@ -144,3 +144,21 @@ After the peer prints `READY`, run this on DUT from the protected folder:
 Only the receiver's `DELIVERED` proves baseline delivery. For repeat runs use
 fresh values from `[guid]::NewGuid().ToString('N')` and use the same value on
 both sides for that pair.
+
+To avoid retyping addresses and reusing nonce values, the source checkout also
+includes a **print-only** helper. It does not open sockets, talk to the VMs or
+modify firewall rules. Use the existing verified test ZIP on the two guests.
+Generate each phase's pair separately. Copy only the command after the console
+label, first to the receiver, then to the sender after `READY` appears.
+
+```powershell
+python -m tools.windows_country_probe_commands --phase before
+python -m tools.windows_country_probe_commands --phase active
+python -m tools.windows_country_probe_commands --phase active --case control
+python -m tools.windows_country_probe_commands --phase after
+```
+
+These commands cover the first outbound IPv4/TCP smoke only. Select
+`--direction in`, `--family 6`, `--protocol udp` and `--case test-2` for
+additional matrix rows. The helper prints an expected outcome, not a verdict.
+Only live receiver output and independent cleanup evidence can qualify the test.
