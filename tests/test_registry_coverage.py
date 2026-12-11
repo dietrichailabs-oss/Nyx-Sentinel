@@ -3,7 +3,8 @@ import json
 from datetime import date
 from ipaddress import ip_network
 from nyx_sentinel.registry_coverage import (Allocation, Snapshot, REGISTRIES,
-                                            parse_snapshot, _prove, broad_prefix_evidence)
+                                            parse_snapshot, _prove, broad_prefix_evidence,
+                                            _failure_address_counts)
 
 
 class RegistryCoverageTests(unittest.TestCase):
@@ -179,3 +180,48 @@ class RegistryCoverageTests(unittest.TestCase):
                              int(report["raw_union_addresses"][family]))
         self.assertEqual(report["disjoint_provider_union_partition"]["4"]
                          ["unverified_broad"]["prefixes"], ["8.0.0.0/7"])
+
+    def test_failure_diagnostic_accounts_for_every_address_without_salvage(self):
+        net = ip_network("8.0.0.0/7")
+        lo = int(net.network_address)
+        hi = int(net.broadcast_address)
+        rows = (Allocation(4, lo - 1, lo + 3, "US", "assigned"),
+                Allocation(4, lo + 2, lo + 3, "US", "allocated"),
+                Allocation(4, lo + 5, lo + 6, "CA", "assigned"),
+                Allocation(4, lo + 7, lo + 8, "", "allocated"),
+                Allocation(4, lo + 9, lo + 10, "US", "reserved"),
+                Allocation(6, lo, hi, "US", "allocated"),
+                Allocation(4, hi, hi + 1, "US", "allocated"))
+        counts = _failure_address_counts(net, "US", rows)
+        self.assertEqual(counts, {"matching_registration": "3",
+                                  "ambiguous_overlap": "2",
+                                  "other_country": "2", "unknown_country": "2",
+                                  "not_allocated_or_assigned": "2",
+                                  "uncovered": str(net.num_addresses - 11)})
+        self.assertEqual(counts, _failure_address_counts(net, "US", tuple(reversed(rows))))
+        raw = json.dumps({"countryCode": "US", "prefixes": {
+            "ipv4": [str(net), "8.0.0.0/8"], "ipv6": []}}).encode()
+        snapshots = tuple(Snapshot(name, date(2026, 12, 1), "0" * 64,
+                                   rows if name == "arin" else ())
+                          for name in sorted(REGISTRIES))
+        report = broad_prefix_evidence(raw, "US", snapshots)
+        part = report["disjoint_provider_union_partition"]["4"]
+        self.assertEqual(part["corroborated_broad"]["addresses"], "0")
+        self.assertEqual(part["unverified_broad"]["addresses"], str(net.num_addresses))
+        self.assertEqual(part["unverified_broad"]["failure_address_counts"], {str(net): counts})
+
+    def test_failure_diagnostic_ipv6_upper_boundary_and_missing_evidence(self):
+        net = ip_network("ffff:ffe0::/27")
+        hi = int(net.broadcast_address)
+        counts = _failure_address_counts(net, "US",
+                                         (Allocation(6, hi, hi, "US", "assigned"),))
+        self.assertEqual(counts["matching_registration"], "1")
+        self.assertEqual(counts["uncovered"], str(net.num_addresses - 1))
+        raw = json.dumps({"countryCode": "US", "prefixes": {
+            "ipv4": [], "ipv6": ["2400::/27"]}}).encode()
+        from unittest.mock import patch
+        with patch("nyx_sentinel.registry_coverage._failure_address_counts",
+                   side_effect=AssertionError("partial diagnostic forbidden")):
+            report = broad_prefix_evidence(raw, "US", (), report_unavailable=True)
+        self.assertIsNone(report["disjoint_provider_union_partition"]["6"]
+                          ["unverified_broad"]["failure_address_counts"])

@@ -123,6 +123,46 @@ def _prove(net, country: str, rows: tuple[Allocation, ...]) -> str:
     return "CORROBORATED_REGISTRATION" if cursor == hi + 1 else "UNCOVERED"
 
 
+def _failure_address_counts(net, country: str, rows: tuple[Allocation, ...]) -> dict:
+    """Aggregate all failure causes, not just the first failing interval.
+
+    Diagnostic only: a matching address inside a failed prefix is still
+    excluded from the qualified union. Never emit sub-prefixes or policy data.
+    Overlaps take precedence over individual record classifications.
+    """
+    categories = ("matching_registration", "uncovered", "ambiguous_overlap",
+                  "other_country", "unknown_country", "not_allocated_or_assigned")
+    counts = dict.fromkeys(categories, 0)
+    lo, stop = int(net.network_address), int(net.broadcast_address) + 1
+    events = {lo: Counter(), stop: Counter()}
+    for row in rows:
+        if row.family != net.version or row.start >= stop or row.end < lo:
+            continue
+        category = ("not_allocated_or_assigned" if row.status not in ADMITTED else
+                    "unknown_country" if not row.country else
+                    "other_country" if row.country != country else
+                    "matching_registration")
+        start, end = max(lo, row.start), min(stop, row.end + 1)
+        events.setdefault(start, Counter())[category] += 1
+        events.setdefault(end, Counter())[category] -= 1
+    active = Counter()
+    cursor = lo
+    for point in sorted(events):
+        total = sum(active.values())
+        if point > cursor:
+            category = ("uncovered" if total == 0 else
+                        "ambiguous_overlap" if total > 1 else
+                        next(k for k, v in active.items() if v == 1))
+            counts[category] += point - cursor
+        active.update(events[point])
+        if any(v < 0 for v in active.values()):
+            raise ValueError("registry diagnostic event mismatch")
+        cursor = point
+    if sum(active.values()) or sum(counts.values()) != net.num_addresses:
+        raise ValueError("registry diagnostic coverage mismatch")
+    return {key: str(value) for key, value in counts.items()}
+
+
 def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, ...], *,
                           report_unavailable: bool = False) -> dict:
     """Inspect raw AND collapsed provider coverage without authorizing it.
@@ -202,6 +242,13 @@ def broad_prefix_evidence(raw: bytes, country: str, snapshots: tuple[Snapshot, .
             "unverified_broad": summary(refused, disclose=True),
             "narrow_not_assessed": summary(narrow, disclose=False),
         }
+        # Only failed canonical broad prefixes, so counts never double-count
+        # nested raw checks. Do not assess partial registry snapshots.
+        partition[str(family)]["unverified_broad"]["failure_address_counts"] = (
+            None if registry_error else {
+                str(net): _failure_address_counts(net, country, rows)
+                for net in refused
+            })
         if sum(int(entry["addresses"]) for entry in partition[str(family)].values()) != int(union_sizes[str(family)]):
             raise ValueError("provider partition coverage mismatch")
     return {"country": country, "source_sha256": sha256(raw).hexdigest(),
