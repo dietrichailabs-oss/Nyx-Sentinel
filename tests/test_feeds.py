@@ -29,6 +29,22 @@ class FeedTests(unittest.TestCase):
             with self.assertRaises(ListError):
                 store.get("source-a")
 
+    def test_reimport_repairs_corrupt_old_content_before_manifest(self):
+        with TemporaryDirectory() as directory:
+            store = FeedStore(directory)
+            original = b"8.8.8.8"
+            old, _ = store.put("s1", original, fmt="cidr")
+            store.put("s1", b"8.8.4.4", fmt="cidr")
+            (Path(directory) / old.file).write_bytes(b"truncated")
+            from unittest.mock import patch
+            with patch.object(store, "_atomic", side_effect=OSError("write failed")):
+                with self.assertRaises(OSError):
+                    store.put("s1", original, fmt="cidr")
+            self.assertEqual(store.get("s1")[1], b"8.8.4.4")
+            repaired, _ = store.put("s1", original, fmt="cidr")
+            self.assertEqual(repaired.sha256, old.sha256)
+            self.assertEqual(store.get("s1")[1], original)
+
     def test_path_traversal_rejected(self):
         with TemporaryDirectory() as dir:
             for source in ("../bad", "/root", "a\\b", "", ".hidden"):
