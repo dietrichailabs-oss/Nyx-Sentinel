@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Nyx Sentinel — Network monitor for Windows and Linux</title>
+<meta name="description" content="Explore Nyx Sentinel, a local-first network monitor by Dietrich AI Labs. Check Windows and Linux release status and find help for the monitoring preview.">
+<meta name="theme-color" content="#081320">
+<link rel="icon" href="assets/sentinel_icon.svg" type="image/svg+xml">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:dark;--ice:#70f9d6;--muted:#b1c2d2;--line:#23384a}
+body{margin:0;background:#081320;color:#f5fbff;font:17px/1.65 "Segoe UI",system-ui,sans-serif}
+main,nav,footer{width:min(1120px,90%);margin:auto}
+nav,footer,.brand,.links,.actions,.platform{display:flex;align-items:center;gap:24px}
+nav,footer,.platform{justify-content:space-between}
+nav{min-height:84px;font-size:15px}
+.brand{font-size:20px;letter-spacing:-.6px;font-weight:700;gap:10px}
+header{border-bottom:1px solid var(--line)}
+a{color:inherit;text-decoration:none}
+a:hover,summary:hover{color:var(--ice)}
+:focus-visible{outline:3px solid #ffc072;outline-offset:6px}
+.hero{display:grid;grid-template-columns:55% 45%;align-items:center;padding:56px 0}
+.hero img{width:100%;display:block}
+small{font:600 13px/1.5 Consolas,monospace;text-transform:uppercase;letter-spacing:1.9px;color:var(--ice)}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(54px,6.6vw,88px);line-height:1.05;letter-spacing:-.06em;margin:19px 0 23px}
+h1 span{color:var(--ice)}
+p{color:var(--muted);max-width:65ch}
+.hero p{font-size:clamp(18px,1.55vw,21px);max-width:45ch}
+.actions{margin-top:32px;gap:14px;flex-wrap:wrap}
+.actions a{padding:12px 21px;border-radius:8px;font-size:16px;font-weight:650;border:1px solid #476075}
+.actions a:first-child{color:#05231f;background:var(--ice);border-color:transparent}
+.actions a:first-child:hover{background:#a1ffe6}
+section+section,footer{border-top:1px solid var(--line);padding:48px 0}
+h2{font-size:clamp(30px,3vw,40px);line-height:1.2;letter-spacing:-.04em;margin-bottom:16px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:20px;margin-top:30px}
+.platform{gap:15px;padding:24px;background:#0e1e2e;border-radius:12px;border:1px solid var(--line);justify-content:flex-start}
+.platform svg{width:32px;flex:none;color:#75b9ff}
+.platform:last-child svg{color:#ffa969}
+.platform p,footer{font-size:15px}
+h3{font-size:20px}
+.status{margin-left:auto;color:#ffd69e;font-size:14px;white-space:nowrap}
+details{border-bottom:1px solid var(--line);padding:18px 0}
+summary{cursor:pointer;font-weight:600}
+details p{padding:12px 20px 2px}
+footer{color:var(--muted);flex-wrap:wrap;padding:28px 0;border:0}
+footer a,details a{color:var(--ice);text-decoration:underline}
+@media(max-width:940px){.grid{grid-template-columns:1fr}.hero{grid-template-columns:60% 40%}.links{gap:15px}}
+@media(max-width:720px){.hero{display:flex;flex-direction:column-reverse;align-items:flex-start;padding:12px 0 40px}.hero img{width:min(62vw,248px);align-self:center}.brand{font-size:17px;gap:4px}.brand img{width:32px;height:32px}nav{gap:8px;min-height:68px;font-size:14px}.links a:first-child{display:none}.actions a{padding:10px 14px;font-size:15px}.actions{gap:10px}.platform{display:grid;grid-template-columns:32px 1fr;padding:18px;gap:4px 14px}.status{grid-column:2;margin:0}section+section{padding:34px 0}footer{gap:12px}h1{font-size:clamp(40px,12vw,66px)}}
+</style>
+</head>
+<body>
+<header><nav aria-label="Main"><a class="brand" href="./"><img src="assets/sentinel_icon.svg" alt="" width="42" height="42">Nyx Sentinel</a>
+<div class="links"><a href="#release">Release status</a><a href="#help">Help</a><a href="https://github.com/dietrichailabs-oss/Nyx-Sentinel">GitHub ↗</a></div></nav></header>
+<main>
+<section class="hero"><div>
+<small>Network monitor · In development</small>
+<h1>Nyx <span>Sentinel</span></h1>
+<p>See which apps connect to the internet. Explore remote addresses, check IP lists and review connection history on your own computer.</p>
+<div class="actions"><a href="#release">Check availability ↓</a><a href="#help">Preview guide</a></div>
+</div><img src="assets/orbit.svg" width="680" style="height:auto" alt=""></section>
+<section id="release"><h2>Release status</h2>
+<p>Windows and Linux packages are under review. No public installer is available. The preview monitors connections only. It cannot block traffic or enforce firewall rules.</p>
+<div class="grid">
+<article class="platform"><svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="2" y="4" width="28" height="19" rx="3"/><path d="M16 23v5m-8 0h16"/></svg><div><h3>Windows</h3><p>Windows 10 and 11 · x64</p></div><span class="status">In review</span></article>
+<article class="platform"><svg aria-hidden="true" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4"><rect x="2" y="5" width="28" height="22" rx="4"/><path d="m8 11 5 5-5 5m8-1h8"/></svg><div><h3>Linux</h3><p>Ubuntu 24.04 / Lubuntu 26.04 · amd64</p></div><span class="status">In review</span></article>
+</div></section>
+<section id="help"><h2>Preview guide</h2>
+<details open><summary>How do I investigate a connection?</summary><p>Open Connections and search for a remote address. Review its socket state and process ID when available. Use your system’s process viewer to identify the app. A list match alone doesn’t establish that a connection is harmful.</p></details>
+<details><summary>What does a country selection do?</summary><p>Search for a country by name or two-letter code. Download its IP ranges on demand and stage the selection for review. Selections stay inactive. A registered IP range can’t tell you someone’s physical location.</p></details>
+<details><summary>Where is my history stored?</summary><p>Observations stay in memory by default. In History &amp; privacy you can enable local recording, export records or delete saved history. Exports may contain IP addresses and other sensitive details.</p></details>
+<details><summary>How do I follow the release?</summary><p>Open the <a href="https://github.com/dietrichailabs-oss/Nyx-Sentinel">GitHub repository</a> and use Watch to follow releases. Check this page for availability before downloading a package.</p></details>
+</section>
+</main>
+<footer><span>© 2026 Dietrich AI Labs</span><a href="https://github.com/dietrichailabs-oss/Nyx-Sentinel/tree/gh-pages/assets">Artwork &amp; source ↗</a></footer>
+</body></html>
