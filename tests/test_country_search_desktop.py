@@ -1,8 +1,13 @@
 """Offline country search behavior, with a real Tk check when display is available."""
 import os
+from collections import deque
+from queue import SimpleQueue
+from threading import Event
+from time import monotonic, sleep
+from types import SimpleNamespace
 import tkinter as tk
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from nyx_sentinel.countries_data import COUNTRIES
 from nyx_sentinel.gui import Dashboard, _country_label, country_matches
@@ -17,6 +22,107 @@ class CountrySearchTests(unittest.TestCase):
         self.assertIn("GB", country_matches("united"))
         self.assertEqual(country_matches("zzzz"), ())
         self.assertEqual(country_matches(""), tuple(COUNTRIES))
+
+    def test_partial_snapshot_discloses_unexamined_rows(self):
+        rows = [SimpleNamespace(family="IPv4", protocol="TCP", local_ip="127.0.0.1",
+                                local_port=i, remote_ip="8.8.8.8" if i == 4000 else "8.8.4.4",
+                                remote_port=443, state="ESTABLISHED", pid=1,
+                                observed_utc="synthetic") for i in range(4001)]
+        ui = SimpleNamespace(active=True, samples=deque(maxlen=90),
+                             frequency=Mock(), previous_ids=set(), history=deque(maxlen=2500),
+                             stat_connections=Mock(), stat_matches=Mock(), notice_var=Mock(),
+                             history_store=None, _draw_graph=Mock(), _render_history=Mock(),
+                             _schedule=Mock())
+        ui.frequency.update.return_value = {}
+        ui._indicator = lambda ip: "List: synthetic" if ip == "8.8.8.8" else "No list indicator"
+        for ordering, expected in ((rows, "0 (partial)"), (list(reversed(rows)), "1 (partial)")):
+            with patch("nyx_sentinel.gui.collect_connections", return_value=ordering):
+                Dashboard._poll(ui)
+            ui.stat_connections.set.assert_called_with("4001")
+            ui.stat_matches.set.assert_called_with(expected)
+            self.assertIn("1 sockets unexamined", ui.notice_var.set.call_args.args[0])
+            self.assertIn("history incomplete", ui.notice_var.set.call_args.args[0])
+
+    def test_preview_reader_is_bounded_and_stale_result_is_discarded(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            if os.environ.get("NYX_REQUIRE_TK_TEST") == "1":
+                raise
+            self.skipTest("Tk display unavailable")
+        root.withdraw()
+        started, release = Event(), Event()
+        from nyx_sentinel.country import CountryError
+        with patch("nyx_sentinel.gui.CountryStore", autospec=True) as bag:
+            store = bag.return_value
+            store.staged.return_value = []
+            store.load_indexes.return_value = {}
+            def get(code):
+                if code == "US":
+                    started.set()
+                    if not release.wait(5):
+                        raise RuntimeError("test release timeout")
+                return SimpleNamespace(name=code, code=code, ipv4=(), ipv6=(), discarded=0,
+                                       retrieved_utc="synthetic", digest="0" * 64)
+            store.get.side_effect = get
+            ui = Dashboard(root)
+            try:
+                root.after_cancel(ui.poll_id)
+                ui.poll_id = None
+                root.after_cancel(ui.queue_id)
+                ui.queue_id = None
+                ui._navigate("countries")
+                self.assertTrue(started.wait(2))
+                self.assertTrue(ui.preview_busy)
+                ui._select_country(_country_label("CA"))
+                self.assertEqual(store.get.call_count, 1)
+                self.assertIn("(CA)", ui.country_preview.cget("text"))
+                # The UI event loop must remain available while the worker is blocked.
+                marker = []
+                root.after(0, lambda: marker.append(True))
+                root.update()
+                self.assertEqual(marker, [True])
+                release.set()
+                deadline = monotonic() + 5
+                while monotonic() < deadline and ui.preview_busy:
+                    ui._drain_country_preview()
+                    sleep(0.01)
+                self.assertFalse(ui.preview_busy)
+                self.assertIn("CA (CA)", ui.country_preview.cget("text"))
+                self.assertEqual([call.args[0] for call in store.get.call_args_list], ["US", "CA"])
+                store.refresh.assert_not_called()
+            finally:
+                release.set()
+                ui.exit()
+
+    def test_initial_caption_callback_cancelled_on_exit(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            if os.environ.get("NYX_REQUIRE_TK_TEST") == "1":
+                raise
+            self.skipTest("Tk display unavailable")
+        root.withdraw()
+        with patch("nyx_sentinel.gui.CountryStore", autospec=True) as bag:
+            bag.return_value.staged.return_value = []
+            bag.return_value.load_indexes.return_value = {}
+            ui = Dashboard(root)
+            token = ui.caption_id
+            self.assertIn(token, root.tk.call("after", "info"))
+            ui.exit()
+            self.assertIsNone(ui.caption_id)
+            self.assertNotIn(token, root.tk.call("after", "info"))
+
+    def test_queue_does_not_invent_retained_cache(self):
+        ui = SimpleNamespace(closed=False, country_queue=SimpleQueue(),
+                             download_busy=True, review_queue=SimpleQueue(),
+                             _sync_country_actions=Mock(), _refresh_country_preview=Mock(),
+                             _drain_country_preview=Mock(), native_trial=None, root=Mock())
+        ui.country_queue.put(("US", None, "No local file exists. Offline failure"))
+        Dashboard._queue_check(ui)
+        self.assertIn("No local file exists", ui.download_message)
+        self.assertNotIn("retained", ui.download_message)
+        self.assertFalse(ui.download_busy)
 
     def test_tk_query_never_changes_policy_or_committed_country_until_selected(self):
         try:
