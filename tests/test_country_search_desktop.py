@@ -95,6 +95,55 @@ class CountrySearchTests(unittest.TestCase):
                 release.set()
                 ui.exit()
 
+    def test_real_large_cache_preview_keeps_event_loop_available(self):
+        # Reproduce the independent QA's large-cache scenario, not just a
+        # blocked mocked reader. All prefixes are synthetic, local data only.
+        import json
+        from ipaddress import IPv4Address
+        from tempfile import TemporaryDirectory
+        from nyx_sentinel.country import CountryStore
+
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            prefixes = [f"{IPv4Address(0x09000000 + 2 * i)}/32" for i in range(100_000)]
+            feed = store.put("US", json.dumps({
+                "country": "Synthetic QA", "countryCode": "US",
+                "prefixes": {"ipv4": prefixes, "ipv6": []}
+            }).encode("utf-8"))
+            self.assertEqual(len(feed.ipv4), 100_000)
+            try:
+                root = tk.Tk()
+            except tk.TclError:
+                if os.environ.get("NYX_REQUIRE_TK_TEST") == "1":
+                    raise
+                self.skipTest("Tk display unavailable")
+            root.withdraw()
+            with patch("nyx_sentinel.gui.CountryStore", return_value=store), \
+                    patch.object(Dashboard, "_schedule"), \
+                    patch("nyx_sentinel.country.download_country",
+                          side_effect=AssertionError("network forbidden")) as download:
+                ui = Dashboard(root)
+                try:
+                    elapsed = []
+                    start = monotonic()
+                    root.after(25, lambda: elapsed.append(monotonic() - start))
+                    ui._navigate("countries")
+                    deadline = start + 60
+                    while monotonic() < deadline:
+                        root.update()
+                        if elapsed and not ui.preview_busy:
+                            break
+                        sleep(0.01)
+                    self.assertTrue(elapsed, "Tk callback never ran")
+                    print(f"NSQA-04 real 100k cached-prefix Tk callback: {elapsed[0]:.3f}s",
+                          flush=True)
+                    self.assertLess(elapsed[0], 1.0, "Large cache blocked the Tk event loop")
+                    self.assertFalse(ui.preview_busy, "Real local preview did not complete")
+                    self.assertIn("100,000", ui.country_preview.cget("text"))
+                    download.assert_not_called()
+                finally:
+                    ui.exit()
+
     def test_initial_caption_callback_cancelled_on_exit(self):
         try:
             root = tk.Tk()
