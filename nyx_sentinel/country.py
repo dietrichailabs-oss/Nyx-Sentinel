@@ -164,6 +164,12 @@ def parse_country(raw: bytes, code: str, *, retrieved_utc: str | None = None) ->
     name = data.get("country")
     if not isinstance(name, str) or not name.strip() or len(name) > 128:
         name = COUNTRIES[code]
+    # JSON escape sequences may decode to lone surrogates, which cannot be
+    # stored as UTF-8 or displayed reliably by the desktop.
+    try:
+        name.encode("utf-8", errors="strict")
+    except UnicodeError as exc:
+        raise CountryError("country name is not valid Unicode") from exc
     digest = sha256(raw).hexdigest()
     return CountryFeed(code=code, name=name.strip(), ipv4=v4, ipv6=v6,
                        discarded=discarded,
@@ -254,7 +260,11 @@ class CountryStore:
             raise CountryError("cached country record has wrong identity/schema")
         if record.get("source") != source_url(code) or record.get("license") != PROVIDER_LICENSE:
             raise CountryError("cached country provenance is invalid")
-        if record.get("sha256_canonical") != _canonical_digest(record):
+        try:
+            checksum = _canonical_digest(record)
+        except UnicodeError as exc:
+            raise CountryError("cached country record is not valid Unicode") from exc
+        if record.get("sha256_canonical") != checksum:
             raise CountryError("cached country record failed checksum")
         # A checksum detects accidental edits, not authenticity or schema validity.
         # Reject malformed metadata before the desktop formats or indexes it.

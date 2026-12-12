@@ -107,6 +107,37 @@ class CountryTests(unittest.TestCase):
             path.write_text(json.dumps(original))
             self.assertEqual(store.get("US"), good)
 
+    def test_invalid_unicode_country_name_preserves_last_good(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            good = store.put("US", example())
+            path = Path(directory) / "us.json"
+            before = path.read_bytes()
+            raw = json.loads(example())
+            raw["country"] = chr(0xd800)
+            with self.assertRaisesRegex(CountryError, "valid Unicode"):
+                store.put("US", json.dumps(raw).encode("utf-8"))
+            self.assertEqual(path.read_bytes(), before)
+            self.assertEqual(store.get("US"), good)
+            raw["country"] = "Example " + chr(0xe9)
+            updated = store.put("US", json.dumps(raw).encode("utf-8"))
+            self.assertEqual(store.get("US"), updated)
+
+    def test_escaped_surrogate_cache_is_a_country_error(self):
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            good = store.put("US", example())
+            path = Path(directory) / "us.json"
+            before = path.read_bytes()
+            saved = json.loads(before)
+            for key in ("name", "retrieved_utc"):
+                with self.subTest(key=key):
+                    path.write_text(json.dumps({**saved, key: chr(0xd800)}))
+                    with self.assertRaisesRegex(CountryError, "valid Unicode"):
+                        store.get("US")
+            path.write_bytes(before)
+            self.assertEqual(store.get("US"), good)
+
     def test_staged_policy_is_inactive_and_requires_validated_data(self):
         with TemporaryDirectory() as directory:
             store = CountryStore(directory)
