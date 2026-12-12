@@ -70,8 +70,13 @@ class FeedStore:
                     f"{source_id}.{digest}.feed", provider, license, len(records))
         self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
         content_path = self.root / feed.file
-        # Content address is immutable; never replace a different validated feed.
-        if not content_path.exists():
+        # Restore a damaged content-addressed file only with the exact bytes
+        # that were just validated. Publish metadata only after content is sound.
+        try:
+            existing = content_path.read_bytes()
+        except FileNotFoundError:
+            existing = None
+        if existing != raw:
             self._atomic(content_path, raw)
         self._atomic(path, json.dumps(asdict(feed), indent=2, sort_keys=True).encode("utf-8"))
         return feed, verdict
