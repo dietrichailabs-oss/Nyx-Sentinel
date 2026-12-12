@@ -1,6 +1,6 @@
 """Nyx Sentinel unified desktop shell (Tk + native Windows DWM caption).
 
-Unprivileged, monitor-only M0.14 preview. All country/legacy list matches are
+Unprivileged, monitor-only M0.17 preview. All country/legacy list matches are
 indicators; neither downloads nor UI controls make firewall-rule changes.
 """
 from __future__ import annotations
@@ -13,6 +13,7 @@ import sys
 import tkinter as tk
 from unicodedata import combining, normalize
 from tkinter import filedialog, messagebox, simpledialog, ttk
+from . import __version__
 from .countries_data import COUNTRIES
 from .country import CountryError, CountryStore, CountryFeed
 from .monitor import collect_connections
@@ -32,6 +33,7 @@ LIGHT = {
     "line": "#D7E2F0", "text": "#182C45", "muted": "#687F98", "accent": "#276BE5",
     "success": "#087D63", "warning": "#966018", "danger": "#BB3543", "input": "#F6F8FD",
 }
+OBSERVATION_LIMIT = 4000
 NAV = (("Overview", "overview"), ("Connections", "connections"),
        ("Country blocking", "countries"), ("IP blocklists", "lists"),
        ("Policy draft", "policy"), ("History & privacy", "history"),
@@ -86,6 +88,10 @@ class Dashboard:
         self.current_country = "US"
         self.download_busy = False
         self.country_queue: SimpleQueue = SimpleQueue()
+        self.preview_queue: SimpleQueue = SimpleQueue()
+        self.preview_generation = 0
+        self.preview_request = None
+        self.preview_busy = False
         self.review_endpoint = review_endpoint
         self.review_queue: SimpleQueue = SimpleQueue()
         self.review_busy = False
@@ -132,7 +138,7 @@ class Dashboard:
         self._build_shell()
         self._schedule(300)
         self._queue_check()
-        self.root.after(150, self._caption_theme)
+        self.caption_id = self.root.after(150, self._initial_caption_theme)
 
     def _tk_label(self, parent, text="", *, size=10, color="text", bold=False,
                   textvariable=None, **kwargs):
@@ -188,7 +194,7 @@ class Dashboard:
         heading = tk.Frame(header, bg=p["shell"])
         heading.pack(side="left")
         self._tk_label(heading, "NYX SENTINEL", size=18, bold=True).pack(anchor="w")
-        self._tk_label(heading, "PROJECT RESURRECTION  /  ENGINEERING M0.14", size=8,
+        self._tk_label(heading, f"PROJECT RESURRECTION  /  M0.17 · {__version__}", size=8,
                        color="muted").pack(anchor="w", pady=(1, 0))
 
         self._button(header, "Light theme" if self.dark else "Dark theme", self._toggle_theme).pack(
@@ -328,9 +334,9 @@ class Dashboard:
         stats = tk.Frame(self.main, bg=self.palette["base"])
         stats.pack(fill="x", pady=(0, 17))
         self._stat_card(stats, "Observed sockets", self.stat_connections, "Current OS snapshot")
-        self._stat_card(stats, "List matches", self.stat_matches, "Indicator only", "warning")
+        self._stat_card(stats, "List matches", self.stat_matches, "Indicator only · partial above 4,000 sockets", "warning")
         self._stat_card(stats, "Country selections", self.stat_countries, "Staged, not enforcing", "success")
-        self._stat_card(stats, "Verified blocked", self.stat_blocks, "Not available in M0.14", "muted")
+        self._stat_card(stats, "Verified blocked", self.stat_blocks, "Not available in monitor-only preview", "muted")
         panel = self._panel(self.main)
         panel.pack(fill="x", pady=(0, 17))
         self._tk_label(panel, "Connection activity", size=13, bold=True).pack(anchor="w")
@@ -370,7 +376,7 @@ class Dashboard:
         self._create_tree(frame, height=24)
         self._render_history()
         disclaimer = self._tk_label(self.main,
-            "Socket snapshots cannot prove blocking, direction or attempts. Frequency indicators are not attacks.",
+            "Socket snapshots cannot prove blocking, direction or attempts. History samples at most 4,000 sockets per poll; frequency indicators are not attacks.",
             size=9, color="warning")
         disclaimer.pack(anchor="w", pady=(13, 0))
 
@@ -514,24 +520,56 @@ class Dashboard:
     def _refresh_country_preview(self):
         if not self.country_preview or not self.country_preview.winfo_exists():
             return
-        try:
-            if not self._country_is_selected():
-                self.country_preview.configure(text="Choose a country to preview its local data.")
-                if self.country_status and self.country_status.winfo_exists():
-                    self.country_status.configure(text=self.download_message)
-                return
-            feed = self.country_store.get(self.current_country)
-            report = (f"{feed.name} ({feed.code})\n"
-                      f"IPv4: {len(feed.ipv4):,} prefixes\n"
-                      f"IPv6: {len(feed.ipv6):,} prefixes\n"
-                      f"Excluded protected entries: {feed.discarded:,}\n"
-                      f"Last successful download: {feed.retrieved_utc}\n"
-                      f"SHA-256: {feed.digest[:20]}…")
-        except CountryError:
-            report = "No validated local country file yet.\nSelect Download / refresh to retrieve it."
-        self.country_preview.configure(text=report)
+        self.preview_generation += 1
+        self.preview_request = None
         if self.country_status and self.country_status.winfo_exists():
             self.country_status.configure(text=self.download_message)
+        if not self._country_is_selected():
+            self.country_preview.configure(text="Choose a country to preview its local data.")
+            return
+        code = self.current_country
+        self.country_preview.configure(text=f"Checking local country data ({code})…")
+        self.preview_request = (self.preview_generation, code)
+        self._start_country_preview()
+
+    def _start_country_preview(self):
+        # At most one reader and one coalesced pending selection; no Tk calls
+        # from a worker. A slow old selection cannot overwrite the current one.
+        if self.closed or self.preview_busy or self.preview_request is None:
+            return
+        generation, code = self.preview_request
+        self.preview_request = None
+        self.preview_busy = True
+        store, results = self.country_store, self.preview_queue
+
+        def worker():
+            try:
+                feed = store.get(code)
+                report = (f"{feed.name} ({feed.code})\n"
+                          f"IPv4: {len(feed.ipv4):,} prefixes\n"
+                          f"IPv6: {len(feed.ipv6):,} prefixes\n"
+                          f"Excluded protected entries: {feed.discarded:,}\n"
+                          f"Last successful download: {feed.retrieved_utc}\n"
+                          f"SHA-256: {feed.digest[:20]}…")
+            except CountryError:
+                report = "No validated local country file yet.\nSelect Download / refresh to retrieve it."
+            except Exception:
+                report = "Local country data could not be checked."
+            results.put((generation, code, report))
+
+        Thread(target=worker, daemon=True, name="sentinel-country-preview").start()
+
+    def _drain_country_preview(self):
+        try:
+            generation, code, report = self.preview_queue.get_nowait()
+        except Empty:
+            return
+        self.preview_busy = False
+        if (generation == self.preview_generation and code == self.current_country
+                and self.country_preview and self.country_preview.winfo_exists()
+                and self._country_is_selected()):
+            self.country_preview.configure(text=report)
+        self._start_country_preview()
 
     def _refresh_staged_list(self):
         if not self.country_staged_list or not self.country_staged_list.winfo_exists():
@@ -554,7 +592,21 @@ class Dashboard:
                 feed = self.country_store.refresh(code)
                 self.country_queue.put((code, feed, None))
             except Exception as exc:
-                self.country_queue.put((code, None, f"{type(exc).__name__}: {exc}"))
+                try:
+                    self.country_store.get(code)
+                    cache_status = "Validated local file retained."
+                except CountryError:
+                    try:
+                        self.country_store._path(code).stat()
+                    except FileNotFoundError:
+                        cache_status = "No local file exists."
+                    except OSError:
+                        cache_status = "Local file status unavailable."
+                    else:
+                        cache_status = "Local file exists but validation failed."
+                except Exception:
+                    cache_status = "Local file status unavailable."
+                self.country_queue.put((code, None, f"{cache_status} {type(exc).__name__}: {exc}"))
         Thread(target=worker, daemon=True, name="sentinel-country-download").start()
 
     def _queue_check(self):
@@ -565,7 +617,7 @@ class Dashboard:
                 code, feed, failure = self.country_queue.get_nowait()
                 self.download_busy = False
                 if failure:
-                    self.download_message = f"Update rejected ({code}); retained last validated file. {failure}"
+                    self.download_message = f"Update rejected ({code}). {failure}"
                 else:
                     self.download_message = (f"Validated {feed.count:,} IPv4/IPv6 prefixes for {feed.name}. "
                                              "No firewall rule was changed.")
@@ -583,6 +635,7 @@ class Dashboard:
                     self.review_button.configure(state="normal")
         except Empty:
             pass
+        self._drain_country_preview()
         if self.native_trial:
             self.native_trial.drain()
             self._render_native()
@@ -665,7 +718,7 @@ class Dashboard:
         self._button(row, "Export current observations", self._export_current).pack(side="left")
         frame = self._panel(self.main, pad=12)
         frame.pack(fill="both", expand=True)
-        self._tk_label(frame, "Current session observations", size=12, bold=True).pack(anchor="w", pady=(0, 8))
+        self._tk_label(frame, "Current session observations · at most 4,000 sockets examined per poll", size=12, bold=True).pack(anchor="w", pady=(0, 8))
         self._create_tree(frame, height=12)
         self._render_history()
 
@@ -715,7 +768,7 @@ class Dashboard:
                 if store is not self.history_store:
                     store.close()
             win = tk.Toplevel(self.root)
-            win.title("Saved observations — local only")
+            win.title("Saved observations — local only, sampled history")
             win.geometry("1000x500")
             win.configure(bg=self.palette["base"])
             search = tk.StringVar()
@@ -745,7 +798,7 @@ class Dashboard:
         self._export(list(self.history))
 
     def _export(self, rows):
-        if not messagebox.askyesno("Export local observations", "This export includes local and remote IP addresses and connection metadata. Store and share it carefully. Continue?", parent=self.root):
+        if not messagebox.askyesno("Export local observations", "This export includes local and remote IP addresses and connection metadata. History is sampled (at most 4,000 sockets examined per poll), not exhaustive. Store and share it carefully. Continue?", parent=self.root):
             return
         filename = filedialog.asksaveasfilename(parent=self.root, defaultextension=".jsonl", filetypes=[("JSON lines", "*.jsonl")], initialfile="nyx-sentinel-observations.jsonl")
         if not filename:
@@ -770,7 +823,7 @@ class Dashboard:
             size=11, justify="left").pack(anchor="w", pady=(12, 20))
         panel2 = self._panel(self.main, pad=23)
         panel2.pack(fill="x", pady=(17, 0))
-        self._tk_label(panel2, "Dietrich AI Labs  •  Project Resurrection", size=14,
+        self._tk_label(panel2, f"Dietrich AI Labs  •  Project Resurrection · M0.17 / {__version__}", size=14,
                        bold=True).pack(anchor="w")
         self._tk_label(panel2,
             "Free and open-source • local-first • no telemetry • no subscription\n"
@@ -863,6 +916,11 @@ class Dashboard:
         style.map("Sentinel.TCombobox", fieldbackground=[("readonly", p["input"])],
                   foreground=[("readonly", p["text"])])
 
+    def _initial_caption_theme(self):
+        self.caption_id = None
+        if not self.closed:
+            self._caption_theme()
+
     def _caption_theme(self):
         self.caption_integrated = apply_caption_colors(
             self.root, self.palette["shell"], self.palette["text"], dark=self.dark)
@@ -940,11 +998,11 @@ class Dashboard:
                 observations = collect_connections()
                 self.live_connections = len(observations)
                 self.samples.append(len(observations))
-                bursts = self.frequency.update(observations[:4000], complete=len(observations) <= 4000)
+                bursts = self.frequency.update(observations[:OBSERVATION_LIMIT], complete=len(observations) <= OBSERVATION_LIMIT)
                 fresh_rows = []
                 current = set()
                 matches_now = 0
-                for obs in observations[:4000]:
+                for obs in observations[:OBSERVATION_LIMIT]:
                     key = (obs.family, obs.protocol, obs.local_ip, obs.local_port,
                            obs.remote_ip, obs.remote_port, obs.state, obs.pid)
                     current.add(key)
@@ -965,8 +1023,12 @@ class Dashboard:
                 self.previous_ids = current
                 self.live_matches = matches_now
                 self.stat_connections.set(str(self.live_connections))
-                self.stat_matches.set(str(matches_now))
-                self.notice_var.set("MONITOR ONLY • OS socket snapshots; no real firewall verdicts")
+                omitted = max(0, len(observations) - OBSERVATION_LIMIT)
+                self.stat_matches.set(f"{matches_now} (partial)" if omitted else str(matches_now))
+                if omitted:
+                    self.notice_var.set(f"MONITOR ONLY • {omitted:,} sockets unexamined this poll; matches and history incomplete")
+                else:
+                    self.notice_var.set("MONITOR ONLY • OS socket snapshots; no real firewall verdicts")
                 if self.history_store is not None:
                     try:
                         self.history_store.append(fresh_rows)
@@ -1041,6 +1103,9 @@ class Dashboard:
             self.root.after_cancel(self.poll_id)
         if self.queue_id is not None:
             self.root.after_cancel(self.queue_id)
+        if self.caption_id is not None:
+            self.root.after_cancel(self.caption_id)
+            self.caption_id = None
         self.root.destroy()
 
 
