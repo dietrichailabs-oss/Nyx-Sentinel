@@ -1,0 +1,41 @@
+name: Sentinel desktop registry integration review (offline)
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths:
+      - '.github/workflows/desktop-registry-integration-review.yml'
+      - 'nyx_sentinel/registry_coverage.py'
+      - 'tests/test_registry_coverage.py'
+permissions:
+  contents: read
+jobs:
+  registry-desktop-integration:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Verify exact authoritative diagnostic sources
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          if ((git rev-parse HEAD:nyx_sentinel/registry_coverage.py) -cne '540f2c2dbd98e7fbcfc3dffcd5109a034ba56e6d') { throw 'Diagnostic source mismatch' }
+          if ((git rev-parse HEAD:tests/test_registry_coverage.py) -cne '6514d2908c32457127c8612fc3909ec3de69f935') { throw 'Diagnostic test mismatch' }
+          python -m py_compile nyx_sentinel/registry_coverage.py tests/test_registry_coverage.py
+          if ($LASTEXITCODE) { throw 'Compile failed' }
+      - name: Run offline registry and desktop policy preflight regression
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          python -m unittest discover -s tests -p test_registry_coverage.py -v
+          if ($LASTEXITCODE) { throw 'Registry regression failed' }
+          python -m unittest discover -s tests -p test_policy_preflight.py -v
+          if ($LASTEXITCODE) { throw 'Policy preflight regression failed' }
+          Write-Host 'DESKTOP_REGISTRY_INTEGRATION_OFFLINE_PASS; NO_NATIVE_EXECUTION; NO_ARTIFACT_UPLOAD; NOT_QUALIFIED_FOR_ENFORCEMENT'
