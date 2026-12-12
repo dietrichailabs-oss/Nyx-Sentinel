@@ -1,0 +1,70 @@
+name: Sentinel staged desktop integration review (offline)
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths:
+      - '.github/workflows/desktop-stage-integration-review.yml'
+permissions:
+  contents: read
+jobs:
+  staged-desktop-review:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: windows-2022
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Stage and verify exact monitor-only source closure
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or (git rev-parse HEAD) -cne $env:GITHUB_SHA) { throw 'Unexpected environment or source' }
+          $stage = Join-Path $env:RUNNER_TEMP 'sentinel-stage-review'
+          python -I packaging/windows/build_preview.py $stage --stage-only
+          if ($LASTEXITCODE) { throw 'Staging failed' }
+          $check = @'
+          import hashlib, json, pathlib, sys
+          root = pathlib.Path(sys.argv[1]).resolve()
+          source = pathlib.Path.cwd().resolve()
+          manifest = json.loads((root / "source-manifest.json").read_text(encoding="utf-8"))
+          assert manifest["mode"] == "MONITOR_ONLY"
+          actual = {p.relative_to(root).as_posix(): hashlib.file_digest(p.open("rb"), "sha256").hexdigest()
+                    for p in root.rglob("*") if p.is_file() and p.name != "source-manifest.json"}
+          assert actual == manifest["files"]
+          assert not any(pathlib.Path(n).suffix.lower() in {".exe", ".dll", ".sys", ".ps1", ".cmd", ".bat", ".msi"} for n in actual)
+          for rel in ("nyx_sentinel/country.py", "nyx_sentinel/gui.py", "nyx_sentinel/policy_preflight.py", "EULA.txt", "USER-GUIDE.md", "LICENSE"):
+              assert actual[rel] == hashlib.sha256((source / rel).read_bytes()).hexdigest(), rel
+          for forbidden in ("native_desktop", "native_lab_client", "windows_status_service", "review_service", "lab_control", "service_admission"):
+              assert not (root / "nyx_sentinel" / (forbidden + ".py")).exists(), forbidden
+          sys.path.insert(0, str(root))
+          from nyx_sentinel import country, gui, policy_preflight
+          for module in (country, gui, policy_preflight):
+              assert pathlib.Path(module.__file__).resolve().is_relative_to(root)
+          print("STAGED_MONITOR_SOURCE_CLOSURE_PASS; files=" + str(len(actual)))
+          '@
+          python -I -c $check $stage
+          if ($LASTEXITCODE) { throw 'Stage identity or isolated imports failed' }
+      - name: Exercise country search from staged source, with mandatory Tk
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:NYX_REQUIRE_TK_TEST = '1'
+          $stage = Join-Path $env:RUNNER_TEMP 'sentinel-stage-review'
+          $test = @'
+          import pathlib, runpy, sys
+          stage = pathlib.Path(sys.argv[1]).resolve()
+          test = pathlib.Path(sys.argv[2]).resolve()
+          sys.path.insert(0, str(stage))
+          from nyx_sentinel import gui
+          assert pathlib.Path(gui.__file__).resolve().is_relative_to(stage)
+          sys.argv = [str(test), "-v"]
+          runpy.run_path(str(test), run_name="__main__")
+          '@
+          python -I -c $test $stage (Join-Path $PWD 'tests/test_country_search_desktop.py')
+          if ($LASTEXITCODE) { throw 'Staged country search regression failed' }
+          Write-Host 'STAGED_COUNTRY_SEARCH_PASS; NO_NATIVE_EXECUTION; NO_ARTIFACT_UPLOAD; SOURCE_ONLY'
