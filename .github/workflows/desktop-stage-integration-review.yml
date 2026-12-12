@@ -4,6 +4,10 @@ on:
     branches: [engineering/desktop-registry-integration-review]
     paths:
       - '.github/workflows/desktop-stage-integration-review.yml'
+      - 'nyx_sentinel/gui.py'
+      - 'nyx_sentinel/feeds.py'
+      - 'tests/test_country_search_desktop.py'
+      - 'tests/test_feeds.py'
 permissions:
   contents: read
 jobs:
@@ -49,7 +53,12 @@ jobs:
           '@
           python -I -c $check $stage
           if ($LASTEXITCODE) { throw 'Stage identity or isolated imports failed' }
-      - name: Exercise country search from staged source, with mandatory Tk
+      - name: Exercise offline content-addressed feed repair
+        shell: pwsh
+        run: |
+          python -m unittest discover -s tests -p test_feeds.py -v
+          if ($LASTEXITCODE) { throw 'Feed cache repair regression failed' }
+      - name: Exercise desktop QA regressions from staged source, with mandatory Tk
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
