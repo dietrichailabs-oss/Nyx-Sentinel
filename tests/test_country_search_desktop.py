@@ -118,8 +118,10 @@ class CountrySearchTests(unittest.TestCase):
                              download_busy=True, review_queue=SimpleQueue(), review_status=Mock(),
                              _sync_country_actions=Mock(), _refresh_country_preview=Mock(),
                              _drain_country_preview=Mock(), native_trial=None, root=Mock())
+        ui._queue_check = Dashboard._queue_check.__get__(ui, Dashboard)
         ui.country_queue.put(("US", None, "No local file exists. Offline failure"))
-        Dashboard._queue_check(ui)
+        ui._queue_check()
+        ui.root.after.assert_called_once_with(250, ui._queue_check)
         self.assertIn("No local file exists", ui.download_message)
         self.assertNotIn("retained", ui.download_message)
         self.assertFalse(ui.download_busy)
