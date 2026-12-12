@@ -1,7 +1,7 @@
 name: Sentinel upstream OpenSSL patch candidate (build only)
 on:
   push:
-    branches: [engineering/country-search-convergence, engineering/desktop-policy-preflight]
+    branches: [engineering/country-search-convergence, engineering/desktop-policy-preflight, engineering/desktop-registry-integration-review]
     paths:
       - '.github/workflows/public-openssl-patch-candidate.yml'
       - 'nyx_sentinel/policy_preflight.py'
@@ -36,7 +36,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight')) { throw 'unexpected execution environment' }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight', 'refs/heads/engineering/desktop-registry-integration-review')) { throw 'unexpected execution environment' }
           if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'source identity mismatch' }
           $upstream = Join-Path $env:GITHUB_WORKSPACE 'upstream-openssl'
           if ((git -C $upstream rev-parse HEAD) -ne 'ef8a8d56d8eb5285bef39a1c6c9887f48b9b9d58') { throw 'upstream identity mismatch' }
@@ -118,7 +118,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight')) { throw 'unexpected execution environment' }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight', 'refs/heads/engineering/desktop-registry-integration-review')) { throw 'unexpected execution environment' }
           if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'source identity mismatch' }
           $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
           $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
@@ -215,7 +215,7 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
-          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight') -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel') { throw 'Unexpected execution environment' }
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -cnotin @('refs/heads/engineering/country-search-convergence', 'refs/heads/engineering/desktop-policy-preflight', 'refs/heads/engineering/desktop-registry-integration-review') -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel') { throw 'Unexpected execution environment' }
           $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
           $stage = "$env:RUNNER_TEMP/sentinel-public-desktop-stage"
           $probe = @'
