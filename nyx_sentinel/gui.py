@@ -652,10 +652,13 @@ class Dashboard:
             if code in self.staged:
                 self.download_message = f"{COUNTRIES[code]} already staged; no firewall rule is active."
             else:
-                self.country_store.get(code)
+                # Prepare the lookup before persisting intent. A second cache
+                # read after the manifest commit could fail and leave the UI
+                # reporting rejection even though staging was already saved.
+                index = self.country_store.get(code).index()
                 updated = self.country_store.set_staged(tuple(self.staged | {code}))
                 self.staged = set(updated)
-                self.country_indexes[code] = self.country_store.get(code).index()
+                self.country_indexes[code] = index
                 self.download_message = f"{COUNTRIES[code]} staged for future blocking; NOT ACTIVE."
                 self._refresh_staged_list()
             self._refresh_country_preview()

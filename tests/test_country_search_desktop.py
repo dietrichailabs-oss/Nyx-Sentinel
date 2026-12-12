@@ -144,6 +144,49 @@ class CountrySearchTests(unittest.TestCase):
                 finally:
                     ui.exit()
 
+    def test_stage_prepares_index_before_persisting_intent(self):
+        from nyx_sentinel.country import CountryError
+
+        store = Mock()
+        index = object()
+        feed = Mock()
+        feed.index.return_value = index
+        ui = SimpleNamespace(_country_is_selected=lambda: True, current_country="US",
+                             country_store=store, staged=set(), country_indexes={},
+                             _refresh_staged_list=Mock(), _refresh_country_preview=Mock())
+        # A cache becoming unreadable after the manifest commit must not cause
+        # a false rejection or a partially updated in-memory staged selection.
+        store.get.side_effect = [feed, CountryError("cache unavailable after commit")]
+        store.set_staged.return_value = ("US",)
+        with patch("nyx_sentinel.gui.messagebox.showerror") as error:
+            Dashboard._stage_country(ui)
+            error.assert_not_called()
+        store.get.assert_called_once_with("US")
+        store.set_staged.assert_called_once_with(("US",))
+        self.assertEqual(store.method_calls, [
+            unittest.mock.call.get("US"), unittest.mock.call.set_staged(("US",))])
+        self.assertEqual(ui.staged, {"US"})
+        self.assertIs(ui.country_indexes["US"], index)
+        ui._refresh_staged_list.assert_called_once()
+        ui._refresh_country_preview.assert_called_once()
+
+    def test_stage_index_failure_leaves_manifest_and_selection_unchanged(self):
+        from nyx_sentinel.country import CountryError
+
+        store = Mock()
+        store.get.return_value.index.side_effect = CountryError("index unavailable")
+        ui = SimpleNamespace(_country_is_selected=lambda: True, current_country="US",
+                             country_store=store, staged={"CA"}, country_indexes={"CA": object()},
+                             _refresh_staged_list=Mock(), _refresh_country_preview=Mock())
+        prior = dict(ui.country_indexes)
+        with patch("nyx_sentinel.gui.messagebox.showerror") as error:
+            Dashboard._stage_country(ui)
+            error.assert_called_once()
+        store.set_staged.assert_not_called()
+        self.assertEqual(ui.staged, {"CA"})
+        self.assertEqual(ui.country_indexes, prior)
+        ui._refresh_staged_list.assert_not_called()
+
     def test_initial_caption_callback_cancelled_on_exit(self):
         try:
             root = tk.Tk()
