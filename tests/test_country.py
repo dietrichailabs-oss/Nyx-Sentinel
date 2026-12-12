@@ -87,6 +87,26 @@ class CountryTests(unittest.TestCase):
             with self.assertRaises(CountryError):
                 store.get("US")
 
+    def test_cached_metadata_schema_refused_even_with_matching_checksum(self):
+        from nyx_sentinel.country import _canonical_digest
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            good = store.put("US", example())
+            path = Path(directory) / "us.json"
+            original = json.loads(path.read_text())
+            for key, value in (("name", None), ("name", ""),
+                               ("discarded", True), ("discarded", -1),
+                               ("discarded", "1"), ("retrieved_utc", []),
+                               ("sha256_original", 123), ("sha256_original", "bad")):
+                with self.subTest(key=key, value=value):
+                    broken = {**original, key: value}
+                    broken["sha256_canonical"] = _canonical_digest(broken)
+                    path.write_text(json.dumps(broken))
+                    with self.assertRaisesRegex(CountryError, "metadata"):
+                        store.get("US")
+            path.write_text(json.dumps(original))
+            self.assertEqual(store.get("US"), good)
+
     def test_staged_policy_is_inactive_and_requires_validated_data(self):
         with TemporaryDirectory() as directory:
             store = CountryStore(directory)

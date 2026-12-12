@@ -256,6 +256,17 @@ class CountryStore:
             raise CountryError("cached country provenance is invalid")
         if record.get("sha256_canonical") != _canonical_digest(record):
             raise CountryError("cached country record failed checksum")
+        # A checksum detects accidental edits, not authenticity or schema validity.
+        # Reject malformed metadata before the desktop formats or indexes it.
+        name = record.get("name")
+        discarded = record.get("discarded")
+        retrieved = record.get("retrieved_utc")
+        digest = record.get("sha256_original")
+        if (not isinstance(name, str) or not name.strip() or len(name) > 128
+                or type(discarded) is not int or not 0 <= discarded <= MAX_PREFIXES_PER_COUNTRY
+                or not isinstance(retrieved, str) or not 0 < len(retrieved) <= 64
+                or not isinstance(digest, str) or not re.fullmatch(r"[a-f0-9]{64}", digest)):
+            raise CountryError("cached country metadata is invalid")
         # Canonical prefixes were all strictly validated on admission. Recheck
         # structural type and address properties before using after disk load.
         if not isinstance(record.get("ipv4"), list) or not isinstance(record.get("ipv6"), list):
