@@ -115,7 +115,7 @@ class CountrySearchTests(unittest.TestCase):
 
     def test_queue_does_not_invent_retained_cache(self):
         ui = SimpleNamespace(closed=False, country_queue=SimpleQueue(),
-                             download_busy=True, review_queue=SimpleQueue(),
+                             download_busy=True, review_queue=SimpleQueue(), review_status=Mock(),
                              _sync_country_actions=Mock(), _refresh_country_preview=Mock(),
                              _drain_country_preview=Mock(), native_trial=None, root=Mock())
         ui.country_queue.put(("US", None, "No local file exists. Offline failure"))
