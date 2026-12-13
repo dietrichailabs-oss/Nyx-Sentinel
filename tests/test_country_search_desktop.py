@@ -187,6 +187,46 @@ class CountrySearchTests(unittest.TestCase):
         self.assertEqual(ui.country_indexes, prior)
         ui._refresh_staged_list.assert_not_called()
 
+    def test_staged_manifest_replace_failure_preserves_disk_and_desktop(self):
+        import json
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from nyx_sentinel.country import CountryStore
+
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            for code, prefix in (("CA", "9.0.0.2/32"), ("US", "9.0.0.4/32")):
+                store.put(code, json.dumps({
+                    "country": "Synthetic QA", "countryCode": code,
+                    "prefixes": {"ipv4": [prefix], "ipv6": []}
+                }).encode("utf-8"))
+            store.set_staged(("CA",))
+            manifest = Path(directory) / "staged.json"
+            original = manifest.read_bytes()
+            box = Mock()
+            box.curselection.return_value = (0,)
+            ui = SimpleNamespace(_country_is_selected=lambda: True, current_country="US",
+                                 country_store=store, staged={"CA"},
+                                 country_indexes=store.load_indexes(("CA",)),
+                                 country_staged_list=box, root=Mock(),
+                                 _refresh_staged_list=Mock(), _refresh_country_preview=Mock())
+            prior = dict(ui.country_indexes)
+            for action in (Dashboard._stage_country, Dashboard._remove_staged):
+                with self.subTest(action=action.__name__), \
+                        patch("nyx_sentinel.country.os.replace",
+                              side_effect=OSError("synthetic disk replacement failure")) as replace, \
+                        patch("nyx_sentinel.gui.messagebox.showerror") as error:
+                    action(ui)
+                    replace.assert_called_once()
+                    error.assert_called_once()
+                    self.assertIn("Unable to save staged selection", error.call_args.args[1])
+                self.assertEqual(manifest.read_bytes(), original)
+                self.assertEqual(store.staged(), ("CA",))
+                self.assertEqual(ui.staged, {"CA"})
+                self.assertEqual(ui.country_indexes, prior)
+                self.assertFalse(list(Path(directory).glob(".sentinel-*.tmp")))
+                ui._refresh_staged_list.assert_not_called()
+
     def test_initial_caption_callback_cancelled_on_exit(self):
         try:
             root = tk.Tk()

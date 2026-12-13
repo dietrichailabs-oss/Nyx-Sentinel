@@ -334,11 +334,14 @@ class CountryStore:
         # Do not persist intent for countries without validated local ranges.
         for code in distinct:
             self.get(code)
-        _atomic_json(self.directory / "staged.json", {
-            "schema": SCHEMA_VERSION, "countries": distinct,
-            "active": False, "mode": "monitor_only",
-            "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        })
+        try:
+            _atomic_json(self.directory / "staged.json", {
+                "schema": SCHEMA_VERSION, "countries": distinct,
+                "active": False, "mode": "monitor_only",
+                "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            })
+        except OSError as exc:
+            raise CountryError("Unable to save staged selection. Check local storage access and retry.") from exc
         return distinct
 
 

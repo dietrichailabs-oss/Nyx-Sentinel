@@ -663,7 +663,7 @@ class Dashboard:
                 self._refresh_staged_list()
             self._refresh_country_preview()
         except CountryError as exc:
-            messagebox.showerror("Country stage rejected", f"Download a validated list first.\n\n{exc}")
+            messagebox.showerror("Country stage rejected", f"Staging could not be completed.\n\n{exc}")
 
     def _remove_staged(self):
         box = self.country_staged_list
