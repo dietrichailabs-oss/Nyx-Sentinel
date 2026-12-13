@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/desktop-stage-concurrency-review.yml'
       - 'nyx_sentinel/country.py'
+      - 'nyx_sentinel/__main__.py'
       - 'nyx_sentinel/gui.py'
       - 'tests/test_country_stage_concurrency.py'
 permissions:

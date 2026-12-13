@@ -23,6 +23,23 @@ with patch('nyx_sentinel.country.download_country', side_effect=AssertionError('
         with _selection_lock(root / 'staged.lock'):
             (root / 'ready').touch()
             sys.stdin.readline()
+    elif action in ('cli-add', 'cli-remove'):
+        from nyx_sentinel.__main__ import run
+        original_staged = CountryStore.staged
+        first = True
+        def staged_with_barrier(self):
+            global first
+            snapshot = original_staged(self)
+            if first:
+                first = False
+                (root / 'ready').touch()
+                assert sys.stdin.readline().strip() == 'commit'
+            return snapshot
+        command, code = ('country-stage', 'US') if action == 'cli-add' else ('country-unstage', 'CA')
+        with patch.object(CountryStore, 'staged', staged_with_barrier):
+            result = run([command, code, '--storage', str(root)], enable_native_desktop=False)
+        assert result == 2, 'CLI accepted stale selection'
+        print('STALE_REFUSED', flush=True)
     else:
         snapshot = store.staged()
         (root / 'ready').touch()
@@ -98,6 +115,37 @@ class CountryStageConcurrencyTests(unittest.TestCase):
         self.store.set_staged(('CA','US'), expected_codes=('CA',))
         self.assert_stale_refusal(child)
         self.assertEqual(self.store.staged(), ('CA','US'))
+
+    def assert_cli_conflict_and_retry(self, child, command, code, expected):
+        original = self.manifest.read_bytes()
+        output, error = child.communicate('commit\n', timeout=10)
+        self.assertEqual(child.returncode, 0, error)
+        self.assertEqual(output.strip(), 'STALE_REFUSED')
+        self.assertIn('changed in another session', error)
+        self.assertEqual(self.manifest.read_bytes(), original)
+        self.assertFalse(json.loads(original)['active'])
+        self.assertEqual(json.loads(original)['mode'], 'monitor_only')
+        from contextlib import redirect_stdout
+        from io import StringIO
+        from nyx_sentinel.__main__ import run
+        with redirect_stdout(StringIO()):
+            self.assertEqual(run([command, code, '--storage', str(self.root)],
+                                 enable_native_desktop=False), 0)
+        self.assertEqual(self.store.staged(), expected)
+        saved = json.loads(self.manifest.read_bytes())
+        self.assertFalse(saved['active'])
+        self.assertEqual(saved['mode'], 'monitor_only')
+
+    def test_cli_stale_add_preserves_winner_and_retries(self):
+        child = self.child('cli-add')
+        self.store.set_staged(('CA',), expected_codes=())
+        self.assert_cli_conflict_and_retry(child, 'country-stage', 'US', ('CA', 'US'))
+
+    def test_cli_stale_removal_preserves_winner_and_retries(self):
+        self.store.set_staged(('CA',), expected_codes=())
+        child = self.child('cli-remove')
+        self.store.set_staged(('CA', 'US'), expected_codes=('CA',))
+        self.assert_cli_conflict_and_retry(child, 'country-unstage', 'CA', ('US',))
 
     def test_contention_refuses_then_process_death_releases_lock(self):
         self.store.set_staged(('CA',))

@@ -199,10 +199,13 @@ def run(argv=None, *, enable_native_desktop=True) -> int:
                 print(f"Downloaded + validated {feed.name}: {feed.count:,} prefixes; last-good stored; NOT enforced")
             elif args.command == "country-stage":
                 target = args.code.upper()
-                selected = store.set_staged((*store.staged(), target))
+                snapshot = store.staged()
+                selected = store.set_staged((*snapshot, target), expected_codes=snapshot)
                 print(f"Staged {target}: {', '.join(selected)} — INACTIVE, no firewall change")
             elif args.command == "country-unstage":
-                selected = store.set_staged(tuple(c for c in store.staged() if c != args.code.upper()))
+                snapshot = store.staged()
+                selected = store.set_staged(tuple(c for c in snapshot if c != args.code.upper()),
+                                            expected_codes=snapshot)
                 print(f"Staged: {', '.join(selected) or '(none)'} — no firewall change")
             elif args.command == "country-staged":
                 print(json.dumps({"countries": store.staged(), "enforcement": "INACTIVE"}, indent=2))
