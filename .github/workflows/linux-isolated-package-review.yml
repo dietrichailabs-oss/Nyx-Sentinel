@@ -1,0 +1,82 @@
+name: Sentinel Linux isolated package lifecycle review
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths:
+      - '.github/workflows/linux-isolated-package-review.yml'
+permissions:
+  contents: read
+jobs:
+  isolated-package-review:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Validate exact monitor DEB in disposable unprivileged package root
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git diff --name-only 643c8c98396158921df4f4e47584a227cb6a1bc2 HEAD)" = '.github/workflows/linux-isolated-package-review.yml'
+          work="$(mktemp -d "$RUNNER_TEMP/sentinel-package-review.XXXXXX")"
+          trap 'rm -rf -- "$work"' EXIT
+          root="$work/root"
+          admin="$root/var/lib/dpkg"
+          mkdir -p "$admin" "$work/control" "$work/reference" "$work/home/data/nyx-sentinel"
+          export HOME="$work/home" XDG_DATA_HOME="$work/home/data" XDG_CONFIG_HOME="$work/home/config"
+          printf 'retained-user-data\n' > "$XDG_DATA_HOME/nyx-sentinel/test-marker"
+          touch "$admin/status"
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/out" --epoch "$(git show -s --format=%ct 26687632c59d895209bfcefbc706a637aedc1a5b)"
+          deb="$work/out/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          printf '%s  %s\n' '54d505fe3a668bb707a7999ae15f2a562e8a49a88a2dca47d79277af93e87fd4' "$deb" | sha256sum --check
+          dpkg-deb -e "$deb" "$work/control"
+          test "$(find "$work/control" -mindepth 1 -printf '%P\n')" = control
+          dpkg-deb -x "$deb" "$work/reference"
+          # The verified control-only archive has no maintainer scripts or triggers.
+          # Never configure, use host package state, elevate, or launch any payload.
+          dpkg_local() {
+            dpkg --root="$root" --admindir="$admin" --log="$work/dpkg.log" --force-not-root --no-triggers "$@"
+          }
+          status_local() {
+            dpkg-query --admindir="$admin" -W -f='${db:Status-Status}\n' nyx-sentinel-preview
+          }
+          verify_payload() {
+            diff -r --no-dereference "$work/reference/usr" "$root/usr"
+            test -x "$root/usr/bin/nyx-sentinel-preview"
+            test -f "$root/usr/share/pixmaps/nyx-sentinel-preview.png"
+            test "$(status_local)" = unpacked
+          }
+          dpkg_local --unpack "$deb"
+          verify_payload
+          # Validate actual desktop-entry syntax and resolve its target inside the disposable root.
+          if command -v desktop-file-validate >/dev/null; then
+            validator="$(command -v desktop-file-validate)"
+          else
+            mkdir "$work/validator"
+            (cd "$work/validator"; apt-get -o Acquire::AllowInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false download desktop-file-utils)
+            dpkg-deb -x "$work"/validator/*.deb "$work/validator/extracted"
+            validator="$work/validator/extracted/usr/bin/desktop-file-validate"
+          fi
+          entry="$root/usr/share/applications/nyx-sentinel-preview.desktop"
+          "$validator" "$entry"
+          grep -Fx 'Exec=/usr/bin/nyx-sentinel-preview gui' "$entry"
+          grep -Fx 'Icon=nyx-sentinel-preview' "$entry"
+          grep -Fx 'Terminal=false' "$entry"
+          dpkg_local --unpack "$deb"
+          verify_payload
+          dpkg_local --purge nyx-sentinel-preview
+          test ! -e "$root/usr/bin/nyx-sentinel-preview"
+          test ! -e "$entry"
+          test ! -e "$root/usr/lib/nyx-sentinel-preview"
+          test ! -e "$root/usr/share/doc/nyx-sentinel-preview"
+          test ! -e "$root/usr/share/pixmaps/nyx-sentinel-preview.png"
+          test -z "$(find "$root/usr" -type f -print 2>/dev/null || true)"
+          test "$(cat "$XDG_DATA_HOME/nyx-sentinel/test-marker")" = retained-user-data
+          echo 'ISOLATED_UNPACK_REUNPACK_PURGE_DESKTOP_SYNTAX_PASS_NO_CONFIGURE_NO_HOST_INSTALL_NO_LAUNCH'
