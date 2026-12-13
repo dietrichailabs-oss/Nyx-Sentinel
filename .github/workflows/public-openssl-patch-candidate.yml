@@ -96,10 +96,15 @@ jobs:
           & $env:SENTINEL_PATCH_PY -m venv "$env:RUNNER_TEMP/sentinel-public-build-venv"
           if ($LASTEXITCODE) { throw 'venv failed' }
           $py = "$env:RUNNER_TEMP/sentinel-public-build-venv/Scripts/python.exe"
-          $deps = @('pyinstaller==6.22.3','pyinstaller-hooks-contrib==2026.10','psutil==7.2.2','altgraph==0.17.4','packaging==24.2','pefile==2023.2.7','pywin32-ctypes==0.2.3','setuptools==75.6.0')
+          $deps = @('pyinstaller==6.22.3','pyinstaller-hooks-contrib==2026.10','psutil==7.2.2','altgraph==0.17.4','packaging==24.2','pefile==2023.2.7','pywin32-ctypes==0.2.3','setuptools==84.2.1')
           $wheels = "$env:RUNNER_TEMP/sentinel-public-build-wheels"
           & $py -m pip --isolated download --only-binary=:all: --no-deps --index-url https://pypi.org/simple --dest $wheels @deps
           if ($LASTEXITCODE) { throw 'wheel download failed' }
+          # Pin the replacement builder wheel to its official PyPI release digest.
+          $setuptoolsWheel = Join-Path $wheels 'setuptools-84.2.1-py3-none-any.whl'
+          if (-not (Test-Path -LiteralPath $setuptoolsWheel -PathType Leaf)) { throw 'patched setuptools wheel missing' }
+          if ((Get-FileHash -LiteralPath $setuptoolsWheel -Algorithm SHA256).Hash.ToLowerInvariant() -cne 'ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2') { throw 'patched setuptools wheel digest mismatch' }
+          Write-Output 'PATCHED_SETUPTOOLS_WHEEL_SHA256=PASS'
           Get-ChildItem $wheels -File | Sort-Object Name | ForEach-Object { Write-Output ("WHEEL_SHA256=" + $_.Name + ":" + (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()) }
           & $py -m pip --isolated install --no-index --no-deps --find-links $wheels @deps
           if ($LASTEXITCODE) { throw 'dependency installation failed' }
