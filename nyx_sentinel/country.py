@@ -6,6 +6,7 @@ performed unless the caller explicitly invokes download_country().
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
@@ -227,6 +228,27 @@ def _atomic_json(path: Path, content: dict) -> None:
             os.unlink(temp)
 
 
+@contextmanager
+def _selection_lock(path: Path):
+    """Nonblocking writer lock on a stable per-store file, released by the OS."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Never unlink this file: cooperating processes must lock the same inode.
+    with path.open("a+b") as lock:
+        lock.seek(0)
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise CountryError("Staged selection is busy in another session. Reopen the preview and retry.") from exc
+        # Closing the descriptor releases the lock, including process exit.
+        # Do not let a redundant explicit unlock mask a successful commit.
+        yield
+
+
 class CountryStore:
     """Validated local cache and *inactive* desired selection; no firewall writes."""
     def __init__(self, directory: str | Path | None = None):
@@ -329,17 +351,24 @@ class CountryStore:
         """Build a complete lookup-only snapshot; never publish partial results."""
         return {code: self.get(code).index() for code in sorted(codes)}
 
-    def set_staged(self, codes: list[str] | tuple[str, ...]) -> tuple[str, ...]:
+    def set_staged(self, codes: list[str] | tuple[str, ...], *,
+                   expected_codes: tuple[str, ...] | None = None) -> tuple[str, ...]:
         distinct = tuple(sorted({check_code(c) for c in codes}))
-        # Do not persist intent for countries without validated local ranges.
+        expected = (None if expected_codes is None else
+                    tuple(sorted({check_code(c) for c in expected_codes})))
+        # Validate before taking the writer lock; large cached feeds can be slow.
+        # The selection comparison and replace must occur inside the same lock.
         for code in distinct:
             self.get(code)
         try:
-            _atomic_json(self.directory / "staged.json", {
-                "schema": SCHEMA_VERSION, "countries": distinct,
-                "active": False, "mode": "monitor_only",
-                "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-            })
+            with _selection_lock(self.directory / "staged.lock"):
+                if expected is not None and self.staged() != expected:
+                    raise CountryError("Staged selection changed in another session. Close and reopen the preview before retrying.")
+                _atomic_json(self.directory / "staged.json", {
+                    "schema": SCHEMA_VERSION, "countries": distinct,
+                    "active": False, "mode": "monitor_only",
+                    "updated_utc": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                })
         except OSError as exc:
             raise CountryError("Unable to save staged selection. Check local storage access and retry.") from exc
         return distinct

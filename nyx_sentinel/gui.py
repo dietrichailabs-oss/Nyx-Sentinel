@@ -689,6 +689,7 @@ class Dashboard:
         # One explicit selection mutation at a time, serialized with refresh.
         # Changing the search query does not retarget an already clicked action.
         self.stage_busy = True
+        expected = tuple(sorted(self.staged))
         desired = tuple(self.staged | {code} if adding else self.staged - {code})
         store, results = self.country_store, self.stage_queue
         self.download_message = f"Preparing staged selection ({code}); enforcement remains OFF."
@@ -700,7 +701,7 @@ class Dashboard:
                 # Prepare lookup before committing intent. set_staged also
                 # validates every retained feed; keep all of that work off Tk.
                 index = store.get(code).index() if adding else None
-                updated = store.set_staged(desired)
+                updated = store.set_staged(desired, expected_codes=expected)
                 results.put((code, adding, updated, index, None))
             except CountryError as exc:
                 results.put((code, adding, None, None, str(exc)))
@@ -716,7 +717,7 @@ class Dashboard:
             return
         self.stage_busy = False
         if failure is not None:
-            self.download_message = f"Staged selection unchanged ({code}): {failure}"
+            self.download_message = f"Staged request not saved ({code}): {failure}"
             if not self.exit_pending:
                 messagebox.showerror("Country stage rejected" if adding else "Country removal rejected",
                                      f"Staging could not be completed.\n\n{failure}", parent=self.root)

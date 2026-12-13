@@ -1,0 +1,35 @@
+name: Sentinel staged selection conflict and recovery
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths:
+      - '.github/workflows/desktop-stage-concurrency-review.yml'
+      - 'nyx_sentinel/country.py'
+      - 'nyx_sentinel/gui.py'
+      - 'tests/test_country_stage_concurrency.py'
+permissions:
+  contents: read
+jobs:
+  selection-conflict:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-2022, ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Verify local staged selection conflict and recovery
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted') { throw 'Hosted runner required' }
+          if ((git rev-parse HEAD) -ne $env:GITHUB_SHA) { throw 'Wrong checkout' }
+          python -B -m unittest discover -s tests -p test_country_stage_concurrency.py -v
+          if ($LASTEXITCODE -ne 0) { throw 'Cross-process selection acceptance failed' }

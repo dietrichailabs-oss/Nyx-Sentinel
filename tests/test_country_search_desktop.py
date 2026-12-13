@@ -220,9 +220,9 @@ class CountrySearchTests(unittest.TestCase):
             self._finish_stage(ui)
             error.assert_not_called()
         store.get.assert_called_once_with("US")
-        store.set_staged.assert_called_once_with(("US",))
+        store.set_staged.assert_called_once_with(("US",), expected_codes=())
         self.assertEqual(store.method_calls, [
-            unittest.mock.call.get("US"), unittest.mock.call.set_staged(("US",))])
+            unittest.mock.call.get("US"), unittest.mock.call.set_staged(("US",), expected_codes=())])
         self.assertEqual(ui.staged, {"US"})
         self.assertIs(ui.country_indexes["US"], index)
         ui._refresh_staged_list.assert_called_once()
@@ -307,7 +307,8 @@ class CountrySearchTests(unittest.TestCase):
                                    discarded=0, retrieved_utc="synthetic", digest="0" * 64,
                                    index=Mock(return_value=object()))
             store.get.return_value = feed
-            def save(codes):
+            def save(codes, *, expected_codes):
+                self.assertEqual(expected_codes, ())
                 started.set()
                 if not release.wait(10):
                     raise RuntimeError("test release timeout")
@@ -336,7 +337,7 @@ class CountrySearchTests(unittest.TestCase):
                     root.update()
                     sleep(0.01)
                 self.assertTrue(ui.closed)
-                store.set_staged.assert_called_once_with(("US",))
+                store.set_staged.assert_called_once_with(("US",), expected_codes=())
                 store.refresh.assert_not_called()
                 self.assertEqual(ui.staged, {"US"})
                 self.assertEqual(ui.current_country, "CA")
