@@ -140,26 +140,32 @@ class CountrySearchTests(unittest.TestCase):
                     self.assertLess(elapsed[0], 1.0, "Large cache blocked the Tk event loop")
                     self.assertFalse(ui.preview_busy, "Real local preview did not complete")
                     self.assertIn("100,000", ui.country_preview.cget("text"))
-                    # Measure the actual synchronous staging and queue-consumer
-                    # index rebuild separately. These are diagnostic timings,
-                    # not a latency acceptance claim.
-                    with patch("nyx_sentinel.gui.messagebox.showerror") as error:
+                    def check_operation(action, busy, label):
+                        ticks = []
                         start = monotonic()
-                        ui._stage_country()
-                        stage_elapsed = monotonic() - start
+                        root.after(25, lambda: ticks.append(monotonic() - start))
+                        action()
+                        deadline = start + 90
+                        while monotonic() < deadline:
+                            root.update()
+                            if ticks and not busy():
+                                break
+                            sleep(0.01)
+                        self.assertTrue(ticks, f"{label} callback never ran")
+                        print(f"NSQA-04 real 100k {label} callback: {ticks[0]:.3f}s", flush=True)
+                        self.assertLess(ticks[0], 1.0, f"{label} blocked Tk")
+                        self.assertFalse(busy(), f"{label} did not complete")
+                    with patch("nyx_sentinel.gui.messagebox.showerror") as error:
+                        check_operation(ui._stage_country, lambda: ui.stage_busy, "stage")
                         error.assert_not_called()
                     self.assertEqual(store.staged(), ("US",))
                     self.assertIn("US", ui.country_indexes)
-                    if ui.queue_id is not None:
-                        root.after_cancel(ui.queue_id)
-                        ui.queue_id = None
-                    ui.download_busy = True
-                    ui.country_queue.put(("US", feed, None))
-                    start = monotonic()
-                    ui._queue_check()
-                    refresh_elapsed = monotonic() - start
-                    print(f"NSQA-04 real 100k stage handler: {stage_elapsed:.3f}s; "
-                          f"refresh index consumer: {refresh_elapsed:.3f}s", flush=True)
+                    old = ui.country_indexes["US"]
+                    # Exercise the actual offline worker and its queue consumer.
+                    with patch.object(store, "refresh", return_value=feed) as refresh:
+                        check_operation(ui._download_country, lambda: ui.download_busy, "refresh")
+                        refresh.assert_called_once_with("US")
+                    self.assertIsNot(ui.country_indexes["US"], old)
                     self.assertFalse(ui.download_busy)
                     self.assertIn("100,000", ui.download_message)
                     deadline = monotonic() + 60
@@ -170,6 +176,20 @@ class CountrySearchTests(unittest.TestCase):
                     download.assert_not_called()
                 finally:
                     ui.exit()
+
+    def _stage_fixture(self, ui):
+        ui.stage_busy = ui.download_busy = ui.exit_pending = False
+        ui.stage_queue = SimpleQueue()
+        ui.root = getattr(ui, "root", Mock())
+        ui._sync_country_actions = Mock()
+        ui._begin_stage_change = Dashboard._begin_stage_change.__get__(ui, Dashboard)
+        return ui
+
+    def _finish_stage(self, ui):
+        result = ui.stage_queue.get(timeout=15)
+        ui.stage_queue.put(result)
+        Dashboard._drain_stage_change(ui)
+        self.assertFalse(ui.stage_busy)
 
     def test_stage_prepares_index_before_persisting_intent(self):
         from nyx_sentinel.country import CountryError
@@ -185,8 +205,10 @@ class CountrySearchTests(unittest.TestCase):
         # a false rejection or a partially updated in-memory staged selection.
         store.get.side_effect = [feed, CountryError("cache unavailable after commit")]
         store.set_staged.return_value = ("US",)
+        self._stage_fixture(ui)
         with patch("nyx_sentinel.gui.messagebox.showerror") as error:
             Dashboard._stage_country(ui)
+            self._finish_stage(ui)
             error.assert_not_called()
         store.get.assert_called_once_with("US")
         store.set_staged.assert_called_once_with(("US",))
@@ -195,7 +217,7 @@ class CountrySearchTests(unittest.TestCase):
         self.assertEqual(ui.staged, {"US"})
         self.assertIs(ui.country_indexes["US"], index)
         ui._refresh_staged_list.assert_called_once()
-        ui._refresh_country_preview.assert_called_once()
+        self.assertEqual(ui._refresh_country_preview.call_count, 2)
 
     def test_stage_index_failure_leaves_manifest_and_selection_unchanged(self):
         from nyx_sentinel.country import CountryError
@@ -206,8 +228,10 @@ class CountrySearchTests(unittest.TestCase):
                              country_store=store, staged={"CA"}, country_indexes={"CA": object()},
                              _refresh_staged_list=Mock(), _refresh_country_preview=Mock())
         prior = dict(ui.country_indexes)
+        self._stage_fixture(ui)
         with patch("nyx_sentinel.gui.messagebox.showerror") as error:
             Dashboard._stage_country(ui)
+            self._finish_stage(ui)
             error.assert_called_once()
         store.set_staged.assert_not_called()
         self.assertEqual(ui.staged, {"CA"})
@@ -238,12 +262,14 @@ class CountrySearchTests(unittest.TestCase):
                                  country_staged_list=box, root=Mock(),
                                  _refresh_staged_list=Mock(), _refresh_country_preview=Mock())
             prior = dict(ui.country_indexes)
+            self._stage_fixture(ui)
             for action in (Dashboard._stage_country, Dashboard._remove_staged):
                 with self.subTest(action=action.__name__), \
                         patch("nyx_sentinel.country.os.replace",
                               side_effect=OSError("synthetic disk replacement failure")) as replace, \
                         patch("nyx_sentinel.gui.messagebox.showerror") as error:
                     action(ui)
+                    self._finish_stage(ui)
                     replace.assert_called_once()
                     error.assert_called_once()
                     self.assertIn("Unable to save staged selection", error.call_args.args[1])
@@ -253,6 +279,75 @@ class CountrySearchTests(unittest.TestCase):
                 self.assertEqual(ui.country_indexes, prior)
                 self.assertFalse(list(Path(directory).glob(".sentinel-*.tmp")))
                 ui._refresh_staged_list.assert_not_called()
+
+    def test_stage_request_remains_bound_to_clicked_country_and_shutdown_drains(self):
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            if os.environ.get("NYX_REQUIRE_TK_TEST") == "1":
+                raise
+            self.skipTest("Tk display unavailable")
+        root.withdraw()
+        started, release = Event(), Event()
+        with patch("nyx_sentinel.gui.CountryStore", autospec=True) as bag, \
+                patch.object(Dashboard, "_schedule"):
+            store = bag.return_value
+            store.staged.return_value = []
+            store.load_indexes.return_value = {}
+            feed = SimpleNamespace(name="Synthetic", code="US", ipv4=(), ipv6=(),
+                                   discarded=0, retrieved_utc="synthetic", digest="0" * 64,
+                                   index=Mock(return_value=object()))
+            store.get.return_value = feed
+            def save(codes):
+                started.set()
+                if not release.wait(10):
+                    raise RuntimeError("test release timeout")
+                return tuple(codes)
+            store.set_staged.side_effect = save
+            ui = Dashboard(root)
+            try:
+                ui._navigate("countries")
+                ui._stage_country()
+                self.assertTrue(started.wait(5))
+                self.assertTrue(ui.stage_busy)
+                ui._select_country(_country_label("CA"))
+                self.assertEqual(ui.stage_country_button["state"], "disabled")
+                ui._stage_country()
+                ui._download_country()
+                ui.exit()
+                self.assertTrue(ui.exit_pending)
+                self.assertFalse(ui.closed)
+                marker = []
+                root.after(0, lambda: marker.append(True))
+                root.update()
+                self.assertEqual(marker, [True])
+                release.set()
+                deadline = monotonic() + 10
+                while not ui.closed and monotonic() < deadline:
+                    root.update()
+                    sleep(0.01)
+                self.assertTrue(ui.closed)
+                store.set_staged.assert_called_once_with(("US",))
+                store.refresh.assert_not_called()
+                self.assertEqual(ui.staged, {"US"})
+                self.assertEqual(ui.current_country, "CA")
+            finally:
+                release.set()
+                if not ui.closed:
+                    ui.exit()
+
+    def test_refresh_completion_does_not_restore_removed_index(self):
+        ui = SimpleNamespace(closed=False, country_queue=SimpleQueue(),
+                             download_busy=True, review_queue=SimpleQueue(), review_status=Mock(),
+                             _sync_country_actions=Mock(), _refresh_country_preview=Mock(),
+                             _drain_country_preview=Mock(), _drain_stage_change=Mock(),
+                             native_trial=None, root=Mock(), staged=set(), country_indexes={})
+        ui._queue_check = Dashboard._queue_check.__get__(ui, Dashboard)
+        feed = Mock(count=1, name="Synthetic")
+        ui.country_queue.put(("US", feed, object(), None))
+        ui._queue_check()
+        self.assertEqual(ui.country_indexes, {})
+        feed.index.assert_not_called()
 
     def test_initial_caption_callback_cancelled_on_exit(self):
         try:
@@ -283,7 +378,8 @@ class CountrySearchTests(unittest.TestCase):
             ui = SimpleNamespace(download_busy=False, current_country="US",
                                  _country_is_selected=lambda: True, country_store=store,
                                  country_queue=SimpleQueue(), _refresh_country_preview=Mock(),
-                                 download_button=Mock())
+                                 download_button=Mock(), stage_busy=False, exit_pending=False,
+                                 staged=set(), _sync_country_actions=Mock())
             for state, expected in (
                 ("missing", "No local file exists."),
                 ("valid", "Validated local file retained."),
@@ -302,7 +398,8 @@ class CountrySearchTests(unittest.TestCase):
                     with patch("nyx_sentinel.country.download_country",
                                side_effect=CountryError("synthetic offline failure")) as download:
                         Dashboard._download_country(ui)
-                        code, feed, failure = ui.country_queue.get(timeout=10)
+                        code, feed, index, failure = ui.country_queue.get(timeout=10)
+                        self.assertIsNone(index)
                         download.assert_called_once_with("US")
                     self.assertEqual(code, "US")
                     self.assertIsNone(feed)
@@ -355,9 +452,10 @@ with patch("nyx_sentinel.gui.CountryStore", autospec=True) as bag:
         ui = SimpleNamespace(closed=False, country_queue=SimpleQueue(),
                              download_busy=True, review_queue=SimpleQueue(), review_status=Mock(),
                              _sync_country_actions=Mock(), _refresh_country_preview=Mock(),
-                             _drain_country_preview=Mock(), native_trial=None, root=Mock())
+                             _drain_country_preview=Mock(), _drain_stage_change=Mock(),
+                             native_trial=None, root=Mock())
         ui._queue_check = Dashboard._queue_check.__get__(ui, Dashboard)
-        ui.country_queue.put(("US", None, "No local file exists. Offline failure"))
+        ui.country_queue.put(("US", None, None, "No local file exists. Offline failure"))
         ui._queue_check()
         ui.root.after.assert_called_once_with(250, ui._queue_check)
         self.assertIn("No local file exists", ui.download_message)
@@ -403,7 +501,7 @@ with patch("nyx_sentinel.gui.CountryStore", autospec=True) as bag:
             # an uncommitted query. Inject a synthetic failure, never a request.
             root.after_cancel(ui.queue_id)
             ui.download_busy = True
-            ui.country_queue.put(("US", None, "synthetic offline failure"))
+            ui.country_queue.put(("US", None, None, "synthetic offline failure"))
             ui._queue_check()
             self.assertFalse(ui.download_busy)
             self.assertEqual(ui.current_country, "CA")

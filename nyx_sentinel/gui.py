@@ -87,6 +87,9 @@ class Dashboard:
         self.closed = False
         self.current_country = "US"
         self.download_busy = False
+        self.stage_busy = False
+        self.exit_pending = False
+        self.stage_queue: SimpleQueue = SimpleQueue()
         self.country_queue: SimpleQueue = SimpleQueue()
         self.preview_queue: SimpleQueue = SimpleQueue()
         self.preview_generation = 0
@@ -178,6 +181,7 @@ class Dashboard:
         self.country_status = None
         self.download_button = None
         self.stage_country_button = None
+        self.remove_country_button = None
         self.review_button = None
 
         self.native_apply_button = self.native_stop_button = None
@@ -451,8 +455,9 @@ class Dashboard:
                                               activestyle="none", exportselection=False)
         self.country_staged_list.pack(fill="both", expand=True, padx=9, pady=10)
         self._refresh_staged_list()
-        self._button(right, "Remove selected staged country", self._remove_staged).pack(
-            fill="x", pady=(12, 5))
+        self.remove_country_button = self._button(right, "Remove selected staged country", self._remove_staged)
+        self.remove_country_button.pack(fill="x", pady=(12, 5))
+        self._sync_country_actions()
         self._tk_label(right, "Data: ipverse / geo-ip-blocks • CC0-1.0 • daily updated at source.\n"
                               "Country reflects registry data, not a reliable physical location.\n"
                               "Automatic blocking remains OFF. Essential network routes must survive.",
@@ -472,10 +477,13 @@ class Dashboard:
 
     def _sync_country_actions(self):
         selected = self._country_is_selected()
+        idle = not (self.download_busy or self.stage_busy or self.exit_pending)
         if self.download_button and self.download_button.winfo_exists():
-            self.download_button.configure(state="normal" if selected and not self.download_busy else "disabled")
+            self.download_button.configure(state="normal" if selected and idle else "disabled")
         if self.stage_country_button and self.stage_country_button.winfo_exists():
-            self.stage_country_button.configure(state="normal" if selected else "disabled")
+            self.stage_country_button.configure(state="normal" if selected and idle else "disabled")
+        if self.remove_country_button and self.remove_country_button.winfo_exists():
+            self.remove_country_button.configure(state="normal" if idle else "disabled")
 
     def _filter_country_choices(self, *_):
         if not self.country_choice or not self.country_choice.winfo_exists():
@@ -572,32 +580,41 @@ class Dashboard:
         self._start_country_preview()
 
     def _refresh_staged_list(self):
+        self.stat_countries.set(str(len(self.staged)))
         if not self.country_staged_list or not self.country_staged_list.winfo_exists():
             return
         self.country_staged_list.delete(0, "end")
         for code in sorted(self.staged):
             self.country_staged_list.insert("end", f"{COUNTRIES[code]} ({code}) — NOT ACTIVE")
-        self.stat_countries.set(str(len(self.staged)))
 
     def _download_country(self):
-        if self.download_busy or not self._country_is_selected():
+        if self.download_busy or self.stage_busy or self.exit_pending or not self._country_is_selected():
             return
         code = self.current_country
         self.download_busy = True
         self.download_message = f"Downloading {COUNTRIES[code]} ({code})..."
         self._refresh_country_preview()
-        self.download_button.configure(state="disabled")
+        self._sync_country_actions()
+        store, results = self.country_store, self.country_queue
+        needs_index = code in self.staged
         def worker():
             try:
-                feed = self.country_store.refresh(code)
-                self.country_queue.put((code, feed, None))
+                feed = store.refresh(code)
+                try:
+                    index = feed.index() if needs_index else None
+                except Exception:
+                    # The cache is already committed; do not misreport a
+                    # rejected download or replace the previous monitor index.
+                    results.put((code, feed, None, "Lookup preparation failed; previous monitor index retained."))
+                    return
+                results.put((code, feed, index, None))
             except Exception as exc:
                 try:
-                    self.country_store.get(code)
+                    store.get(code)
                     cache_status = "Validated local file retained."
                 except CountryError:
                     try:
-                        self.country_store._path(code).stat()
+                        store._path(code).stat()
                     except FileNotFoundError:
                         cache_status = "No local file exists."
                     except OSError:
@@ -606,7 +623,7 @@ class Dashboard:
                         cache_status = "Local file exists but validation failed."
                 except Exception:
                     cache_status = "Local file status unavailable."
-                self.country_queue.put((code, None, f"{cache_status} {type(exc).__name__}: {exc}"))
+                results.put((code, None, None, f"{cache_status} {type(exc).__name__}: {exc}"))
         Thread(target=worker, daemon=True, name="sentinel-country-download").start()
 
     def _queue_check(self):
@@ -614,15 +631,17 @@ class Dashboard:
             return
         try:
             while True:
-                code, feed, failure = self.country_queue.get_nowait()
+                code, feed, index, failure = self.country_queue.get_nowait()
                 self.download_busy = False
-                if failure:
+                if feed is None:
                     self.download_message = f"Update rejected ({code}). {failure}"
                 else:
                     self.download_message = (f"Validated {feed.count:,} IPv4/IPv6 prefixes for {feed.name}. "
                                              "No firewall rule was changed.")
-                    if code in self.staged:
-                        self.country_indexes[code] = feed.index()
+                    if failure:
+                        self.download_message += f" {failure}"
+                    elif code in self.staged and index is not None:
+                        self.country_indexes[code] = index
                 self._sync_country_actions()
                 self._refresh_country_preview()
         except Empty:
@@ -635,6 +654,9 @@ class Dashboard:
                     self.review_button.configure(state="normal")
         except Empty:
             pass
+        self._drain_stage_change()
+        if self.closed:
+            return
         self._drain_country_preview()
         if self.native_trial:
             self.native_trial.drain()
@@ -645,42 +667,72 @@ class Dashboard:
         self.country_indexes = self.country_store.load_indexes(self.staged)
 
     def _stage_country(self):
-        if not self._country_is_selected():
+        if self.stage_busy or self.download_busy or self.exit_pending or not self._country_is_selected():
             return
         code = self.current_country
-        try:
-            if code in self.staged:
-                self.download_message = f"{COUNTRIES[code]} already staged; no firewall rule is active."
-            else:
-                # Prepare the lookup before persisting intent. A second cache
-                # read after the manifest commit could fail and leave the UI
-                # reporting rejection even though staging was already saved.
-                index = self.country_store.get(code).index()
-                updated = self.country_store.set_staged(tuple(self.staged | {code}))
-                self.staged = set(updated)
-                self.country_indexes[code] = index
-                self.download_message = f"{COUNTRIES[code]} staged for future blocking; NOT ACTIVE."
-                self._refresh_staged_list()
+        if code in self.staged:
+            self.download_message = f"{COUNTRIES[code]} already staged; no firewall rule is active."
             self._refresh_country_preview()
-        except CountryError as exc:
-            messagebox.showerror("Country stage rejected", f"Staging could not be completed.\n\n{exc}")
+            return
+        self._begin_stage_change(code, True)
 
     def _remove_staged(self):
+        if self.stage_busy or self.download_busy or self.exit_pending:
+            return
         box = self.country_staged_list
         if not box or not box.curselection():
             return
-        pos = box.curselection()[0]
-        code = sorted(self.staged)[pos]
+        code = sorted(self.staged)[box.curselection()[0]]
+        self._begin_stage_change(code, False)
+
+    def _begin_stage_change(self, code, adding):
+        # One explicit selection mutation at a time, serialized with refresh.
+        # Changing the search query does not retarget an already clicked action.
+        self.stage_busy = True
+        desired = tuple(self.staged | {code} if adding else self.staged - {code})
+        store, results = self.country_store, self.stage_queue
+        self.download_message = f"Preparing staged selection ({code}); enforcement remains OFF."
+        self._sync_country_actions()
+        self._refresh_country_preview()
+
+        def worker():
+            try:
+                # Prepare lookup before committing intent. set_staged also
+                # validates every retained feed; keep all of that work off Tk.
+                index = store.get(code).index() if adding else None
+                updated = store.set_staged(desired)
+                results.put((code, adding, updated, index, None))
+            except CountryError as exc:
+                results.put((code, adding, None, None, str(exc)))
+            except Exception:
+                results.put((code, adding, None, None, "Local selection preparation failed."))
+
+        Thread(target=worker, daemon=True, name="sentinel-country-stage").start()
+
+    def _drain_stage_change(self):
         try:
-            self.staged = set(self.country_store.set_staged(tuple(self.staged - {code})))
-        except CountryError as exc:
-            self.download_message = f"Staged selection unchanged: {exc}"
-            self._refresh_country_preview()
-            messagebox.showerror("Country removal rejected", str(exc), parent=self.root)
+            code, adding, updated, index, failure = self.stage_queue.get_nowait()
+        except Empty:
             return
-        self.country_indexes.pop(code, None)
-        self.download_message = f"Removed staged policy for {COUNTRIES[code]}; firewall unchanged."
-        self._refresh_staged_list()
+        self.stage_busy = False
+        if failure is not None:
+            self.download_message = f"Staged selection unchanged ({code}): {failure}"
+            if not self.exit_pending:
+                messagebox.showerror("Country stage rejected" if adding else "Country removal rejected",
+                                     f"Staging could not be completed.\n\n{failure}", parent=self.root)
+        else:
+            self.staged = set(updated)
+            if adding:
+                self.country_indexes[code] = index
+                self.download_message = f"{COUNTRIES[code]} staged for future blocking; NOT ACTIVE."
+            else:
+                self.country_indexes.pop(code, None)
+                self.download_message = f"Removed staged policy for {COUNTRIES[code]}; firewall unchanged."
+            self._refresh_staged_list()
+        if self.exit_pending:
+            self.exit()
+            return
+        self._sync_country_actions()
         self._refresh_country_preview()
 
     def _lists(self):
@@ -1096,6 +1148,15 @@ class Dashboard:
         self._render_history()
 
     def exit(self):
+        # A local manifest transaction may already be in progress. Drain its
+        # result before destroying Tk; never abandon a committed selection.
+        if self.stage_busy:
+            self.exit_pending = True
+            self.download_message = "Finishing local staged selection before closing."
+            self._sync_country_actions()
+            if self.country_status and self.country_status.winfo_exists():
+                self.country_status.configure(text=self.download_message)
+            return
         if self.native_trial and self.native_trial.busy:
             self._stop_native()
             self._navigate("native")
