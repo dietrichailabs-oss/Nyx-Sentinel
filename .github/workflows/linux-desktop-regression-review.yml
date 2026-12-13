@@ -1,0 +1,80 @@
+name: Sentinel extracted Linux monitor preview regression (offline)
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths:
+      - '.github/workflows/linux-desktop-regression-review.yml'
+permissions:
+  contents: read
+jobs:
+  extracted-linux-preview:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Build and verify monitor-only DEB without installing
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git rev-parse HEAD^)" = 26687632c59d895209bfcefbc706a637aedc1a5b
+          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/linux-desktop-regression-review.yml
+          work="$RUNNER_TEMP/sentinel-extracted-linux-review"
+          mkdir "$work"
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/out" --epoch "$(git show -s --format=%ct HEAD^)"
+          deb="$work/out/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          test "$(dpkg-deb -f "$deb" Package)" = nyx-sentinel-preview
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          dpkg-deb -e "$deb" "$work/control"
+          test "$(find "$work/control" -maxdepth 1 -type f -printf '%f\n')" = control
+          dpkg-deb -x "$deb" "$work/extracted"
+          /usr/bin/python3 -I -B - "$work/extracted" <<'PY'
+          import hashlib, pathlib, sys
+          root = pathlib.Path(sys.argv[1]).resolve()
+          src = pathlib.Path.cwd()
+          lib = root / 'usr/lib/nyx-sentinel-preview/nyx_sentinel'
+          forbidden = {'native_desktop.py', 'native_lab_client.py', 'review_service.py',
+                       'windows_status_service.py', 'winpipe.py'}
+          assert lib.is_dir()
+          assert not any(p.is_symlink() for p in root.rglob('*'))
+          assert not forbidden.intersection(p.name for p in lib.iterdir())
+          for p in lib.rglob('*'):
+              if p.is_file():
+                  assert p.read_bytes() == (src / 'nyx_sentinel' / p.relative_to(lib)).read_bytes()
+          for name, packaged in [('LICENSE', 'LICENSE'), ('EULA.txt', 'EULA.txt'),
+                                 ('USER-GUIDE.md', 'README.md')]:
+              assert (src / name).read_bytes() == (root / 'usr/share/doc/nyx-sentinel-preview' / packaged).read_bytes()
+          assert {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and p.stat().st_mode & 0o111} == {'usr/bin/nyx-sentinel-preview'}
+          print('LINUX_EXTRACTED_MONITOR_PAYLOAD_IDENTITY_PASS')
+          PY
+          sha256sum "$deb"
+      - name: Mandatory ordinary-user Tk regression from extracted DEB
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          work="$RUNNER_TEMP/sentinel-extracted-linux-review"
+          lib="$work/extracted/usr/lib/nyx-sentinel-preview"
+          mkdir "$work/home"
+          export HOME="$work/home" XDG_DATA_HOME="$work/home/data" XDG_CONFIG_HOME="$work/home/config"
+          export NYX_REQUIRE_TK_TEST=1
+          command -v xvfb-run
+          command -v xauth
+          /usr/bin/python3 -I -B -c 'import tkinter; print("Tk", tkinter.TkVersion)'
+          xvfb-run -a /usr/bin/python3 -I -B - "$lib" "$PWD/tests/test_country_search_desktop.py" <<'PY'
+          import pathlib, runpy, sys
+          lib = pathlib.Path(sys.argv[1]).resolve()
+          tests = pathlib.Path(sys.argv[2]).resolve()
+          sys.path.insert(0, str(lib))
+          from nyx_sentinel import gui
+          assert pathlib.Path(gui.__file__).resolve().is_relative_to(lib)
+          sys.argv = [str(tests), '-v']
+          runpy.run_path(str(tests), run_name='__main__')
+          PY
+          echo LINUX_EXTRACTED_MONITOR_TK_PASS_NO_INSTALL_NO_NATIVE_EXECUTION_NO_ARTIFACT_UPLOAD
