@@ -140,6 +140,33 @@ class CountrySearchTests(unittest.TestCase):
                     self.assertLess(elapsed[0], 1.0, "Large cache blocked the Tk event loop")
                     self.assertFalse(ui.preview_busy, "Real local preview did not complete")
                     self.assertIn("100,000", ui.country_preview.cget("text"))
+                    # Measure the actual synchronous staging and queue-consumer
+                    # index rebuild separately. These are diagnostic timings,
+                    # not a latency acceptance claim.
+                    with patch("nyx_sentinel.gui.messagebox.showerror") as error:
+                        start = monotonic()
+                        ui._stage_country()
+                        stage_elapsed = monotonic() - start
+                        error.assert_not_called()
+                    self.assertEqual(store.staged(), ("US",))
+                    self.assertIn("US", ui.country_indexes)
+                    if ui.queue_id is not None:
+                        root.after_cancel(ui.queue_id)
+                        ui.queue_id = None
+                    ui.download_busy = True
+                    ui.country_queue.put(("US", feed, None))
+                    start = monotonic()
+                    ui._queue_check()
+                    refresh_elapsed = monotonic() - start
+                    print(f"NSQA-04 real 100k stage handler: {stage_elapsed:.3f}s; "
+                          f"refresh index consumer: {refresh_elapsed:.3f}s", flush=True)
+                    self.assertFalse(ui.download_busy)
+                    self.assertIn("100,000", ui.download_message)
+                    deadline = monotonic() + 60
+                    while ui.preview_busy and monotonic() < deadline:
+                        root.update()
+                        sleep(0.01)
+                    self.assertFalse(ui.preview_busy)
                     download.assert_not_called()
                 finally:
                     ui.exit()
@@ -244,6 +271,85 @@ class CountrySearchTests(unittest.TestCase):
             ui.exit()
             self.assertIsNone(ui.caption_id)
             self.assertNotIn(token, root.tk.call("after", "info"))
+
+    def test_download_worker_reports_actual_local_cache_states(self):
+        import json
+        from tempfile import TemporaryDirectory
+        from nyx_sentinel.country import CountryStore, CountryError
+
+        with TemporaryDirectory() as directory:
+            store = CountryStore(directory)
+            path = store._path("US")
+            ui = SimpleNamespace(download_busy=False, current_country="US",
+                                 _country_is_selected=lambda: True, country_store=store,
+                                 country_queue=SimpleQueue(), _refresh_country_preview=Mock(),
+                                 download_button=Mock())
+            for state, expected in (
+                ("missing", "No local file exists."),
+                ("valid", "Validated local file retained."),
+                ("invalid", "Local file exists but validation failed."),
+            ):
+                with self.subTest(state=state):
+                    if state == "valid":
+                        store.put("US", json.dumps({
+                            "country": "Synthetic QA", "countryCode": "US",
+                            "prefixes": {"ipv4": ["9.0.0.2/32"], "ipv6": []}
+                        }).encode("utf-8"))
+                    elif state == "invalid":
+                        path.write_bytes(b"synthetic corrupt cache")
+                    before = path.read_bytes() if path.exists() else None
+                    ui.download_busy = False
+                    with patch("nyx_sentinel.country.download_country",
+                               side_effect=CountryError("synthetic offline failure")) as download:
+                        Dashboard._download_country(ui)
+                        code, feed, failure = ui.country_queue.get(timeout=10)
+                        download.assert_called_once_with("US")
+                    self.assertEqual(code, "US")
+                    self.assertIsNone(feed)
+                    self.assertIn(expected, failure)
+                    self.assertEqual(path.read_bytes() if path.exists() else None, before)
+
+    def test_immediate_exit_reopen_has_clean_process_stderr(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+        from nyx_sentinel import gui
+
+        # A separate process captures Tcl's native stderr as well as Python's.
+        # Explicitly import the same staged source as this test, not the checkout.
+        code = """
+import sys, time, tkinter as tk
+from unittest.mock import patch
+sys.path.insert(0, sys.argv[1])
+from nyx_sentinel.gui import Dashboard
+try:
+    root = tk.Tk()
+except tk.TclError:
+    sys.exit(77)
+root.withdraw()
+with patch("nyx_sentinel.gui.CountryStore", autospec=True) as bag:
+    bag.return_value.staged.return_value = []
+    bag.return_value.load_indexes.return_value = {}
+    with patch.object(Dashboard, "_schedule"):
+        ui = Dashboard(root)
+        ui.exit()
+        other = tk.Tk()
+        other.withdraw()
+        deadline = time.monotonic() + 0.4
+        try:
+            while time.monotonic() < deadline:
+                other.update()
+                time.sleep(0.01)
+        finally:
+            other.destroy()
+"""
+        result = subprocess.run(
+            [sys.executable, "-I", "-c", code, str(Path(gui.__file__).resolve().parents[1])],
+            capture_output=True, text=True, timeout=30)
+        if result.returncode == 77 and os.environ.get("NYX_REQUIRE_TK_TEST") != "1":
+            self.skipTest("Tk display unavailable")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr.strip(), "", "Unexpected Tcl/Python stderr")
 
     def test_queue_does_not_invent_retained_cache(self):
         ui = SimpleNamespace(closed=False, country_queue=SimpleQueue(),
