@@ -124,37 +124,46 @@ class CountrySearchTests(unittest.TestCase):
                           side_effect=AssertionError("network forbidden")) as download:
                 ui = Dashboard(root)
                 try:
-                    elapsed = []
-                    start = monotonic()
-                    root.after(25, lambda: elapsed.append(monotonic() - start))
-                    ui._navigate("countries")
-                    deadline = start + 60
-                    while monotonic() < deadline:
-                        root.update()
-                        if elapsed and not ui.preview_busy:
-                            break
-                        sleep(0.01)
-                    self.assertTrue(elapsed, "Tk callback never ran")
-                    print(f"NSQA-04 real 100k cached-prefix Tk callback: {elapsed[0]:.3f}s",
-                          flush=True)
-                    self.assertLess(elapsed[0], 1.0, "Large cache blocked the Tk event loop")
-                    self.assertFalse(ui.preview_busy, "Real local preview did not complete")
-                    self.assertIn("100,000", ui.country_preview.cget("text"))
-                    def check_operation(action, busy, label):
+                    def check_operation(action, busy, label, timeout=90):
+                        # Keep a recurring Tk heartbeat until the worker result
+                        # has been consumed, not just its first callback. Include
+                        # the tail to catch a stall in the final queue consumer.
                         ticks = []
+                        timer = None
                         start = monotonic()
-                        root.after(25, lambda: ticks.append(monotonic() - start))
-                        action()
-                        deadline = start + 90
-                        while monotonic() < deadline:
-                            root.update()
-                            if ticks and not busy():
-                                break
-                            sleep(0.01)
-                        self.assertTrue(ticks, f"{label} callback never ran")
-                        print(f"NSQA-04 real 100k {label} callback: {ticks[0]:.3f}s", flush=True)
-                        self.assertLess(ticks[0], 1.0, f"{label} blocked Tk")
-                        self.assertFalse(busy(), f"{label} did not complete")
+
+                        def pulse():
+                            nonlocal timer
+                            ticks.append(monotonic())
+                            timer = root.after(25, pulse)
+
+                        timer = root.after(25, pulse)
+                        try:
+                            action()
+                            deadline = start + timeout
+                            while monotonic() < deadline:
+                                root.update()
+                                if ticks and not busy():
+                                    break
+                                sleep(0.01)
+                            end = monotonic()
+                            self.assertTrue(ticks, f"{label} callback never ran")
+                            boundaries = [start, *ticks, end]
+                            max_gap = max(right - left for left, right in
+                                          zip(boundaries, boundaries[1:]))
+                            print(f"NSQA-04 real 100k {label}: first={ticks[0]-start:.3f}s "
+                                  f"max_gap={max_gap:.3f}s total={end-start:.3f}s "
+                                  f"callbacks={len(ticks)}", flush=True)
+                            self.assertFalse(busy(), f"{label} did not complete")
+                            self.assertLess(max_gap, 1.0,
+                                            f"{label} blocked Tk during operation")
+                        finally:
+                            if timer is not None:
+                                root.after_cancel(timer)
+
+                    check_operation(lambda: ui._navigate("countries"),
+                                    lambda: ui.preview_busy, "preview", timeout=60)
+                    self.assertIn("100,000", ui.country_preview.cget("text"))
                     with patch("nyx_sentinel.gui.messagebox.showerror") as error:
                         check_operation(ui._stage_country, lambda: ui.stage_busy, "stage")
                         error.assert_not_called()
