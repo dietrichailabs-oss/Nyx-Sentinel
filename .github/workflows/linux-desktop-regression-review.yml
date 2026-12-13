@@ -15,6 +15,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          fetch-depth: 0
       - name: Build and verify monitor-only DEB without installing
         shell: bash
         run: |
@@ -23,11 +24,11 @@ jobs:
           test "$(id -u)" -ne 0
           test "$(uname -m)" = x86_64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          test "$(git rev-parse HEAD^)" = 26687632c59d895209bfcefbc706a637aedc1a5b
-          test "$(git diff --name-only HEAD^ HEAD)" = .github/workflows/linux-desktop-regression-review.yml
+          git merge-base --is-ancestor 26687632c59d895209bfcefbc706a637aedc1a5b HEAD
+          test "$(git diff --name-only 26687632c59d895209bfcefbc706a637aedc1a5b HEAD)" = .github/workflows/linux-desktop-regression-review.yml
           work="$RUNNER_TEMP/sentinel-extracted-linux-review"
           mkdir "$work"
-          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/out" --epoch "$(git show -s --format=%ct HEAD^)"
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/out" --epoch "$(git show -s --format=%ct 26687632c59d895209bfcefbc706a637aedc1a5b)"
           deb="$work/out/nyx-sentinel-preview_0.0.18-3_amd64.deb"
           test "$(dpkg-deb -f "$deb" Package)" = nyx-sentinel-preview
           test "$(dpkg-deb -f "$deb" Architecture)" = amd64
