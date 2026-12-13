@@ -55,6 +55,10 @@ jobs:
           print('LINUX_EXTRACTED_MONITOR_PAYLOAD_IDENTITY_PASS')
           PY
           sha256sum "$deb"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
       - name: Mandatory ordinary-user Tk regression from extracted DEB
         shell: bash
         run: |
@@ -67,8 +71,8 @@ jobs:
           export NYX_REQUIRE_TK_TEST=1
           command -v xvfb-run
           command -v xauth
-          /usr/bin/python3 -I -B -c 'import tkinter; print("Tk", tkinter.TkVersion)'
-          xvfb-run -a /usr/bin/python3 -I -B - "$lib" "$PWD/tests/test_country_search_desktop.py" <<'PY'
+          python -I -B -c 'import sys, tkinter; print(sys.version.split()[0], "Tk", tkinter.TkVersion)'
+          xvfb-run -a python -I -B - "$lib" "$PWD/tests/test_country_search_desktop.py" <<'PY'
           import pathlib, runpy, sys
           lib = pathlib.Path(sys.argv[1]).resolve()
           tests = pathlib.Path(sys.argv[2]).resolve()
