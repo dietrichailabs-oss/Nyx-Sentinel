@@ -1,0 +1,95 @@
+name: Sentinel Linux distro dependency review (no install)
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths:
+      - '.github/workflows/linux-distro-dependency-review.yml'
+permissions:
+  contents: read
+jobs:
+  distro-dependency-review:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Extract project and distro dependencies as ordinary user
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git diff --name-only 8a35904154c799ad297f1f035ec2dcb26d6fe9e4 HEAD)" = .github/workflows/linux-distro-dependency-review.yml
+          work="$RUNNER_TEMP/sentinel-distro-review"
+          mkdir -p "$work/debs" "$work/deps" "$work/home"
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/out" --epoch "$(git show -s --format=%ct 26687632c59d895209bfcefbc706a637aedc1a5b)"
+          deb="$work/out/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          test "$(dpkg-deb -f "$deb" Depends)" = 'python3 (>= 3.11), python3-tk, python3-psutil (>= 5.9), iproute2'
+          sha256sum "$deb"
+          dpkg-deb -x "$deb" "$work/project"
+          cd "$work/debs"
+          # Read configured signed distro indexes; never install, update host indexes, or relax authentication.
+          apt-get -o Acquire::AllowInsecureRepositories=false -o APT::Get::AllowUnauthenticated=false download python3-tk python3-psutil libtcl8.6 libtk8.6 tk8.6-blt2.5
+          for package in *.deb; do
+            dpkg-deb -f "$package" Package Version Architecture
+            sha256sum "$package"
+            dpkg-deb -x "$package" "$work/deps"
+          done
+          /usr/bin/python3 -I -B -c 'import sys; assert sys.version_info >= (3, 11); print(sys.version.split()[0])'
+          command -v ip
+          ip -Version
+      - name: Verify distro ABI and extracted launcher with no ambient socket observation
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          work="$RUNNER_TEMP/sentinel-distro-review"
+          export HOME="$work/home" XDG_DATA_HOME="$work/home/data" XDG_CONFIG_HOME="$work/home/config"
+          export LD_LIBRARY_PATH="$work/deps/usr/lib/x86_64-linux-gnu"
+          export TCL_LIBRARY="$work/deps/usr/share/tcltk/tcl8.6"
+          export TK_LIBRARY="$work/deps/usr/share/tcltk/tk8.6"
+          command -v xvfb-run
+          xvfb-run -a /usr/bin/python3 -I -B - "$work" <<'PY'
+          import pathlib, runpy, sys
+          from unittest.mock import patch
+          work = pathlib.Path(sys.argv[1]).resolve()
+          deps = work / 'deps/usr/lib/python3/dist-packages'
+          project = work / 'project/usr/lib/nyx-sentinel-preview'
+          stdlib = work / 'deps/usr/lib' / ('python%d.%d' % sys.version_info[:2])
+          sys.path.insert(0, str(stdlib / 'lib-dynload'))
+          sys.path.insert(0, str(stdlib))
+          sys.path.insert(0, str(deps))
+          sys.path.insert(0, str(project))
+          import tkinter, _tkinter, psutil
+          from nyx_sentinel import gui, monitor
+          assert pathlib.Path(psutil.__file__).resolve().is_relative_to(deps)
+          assert pathlib.Path(tkinter.__file__).resolve().is_relative_to(stdlib)
+          assert pathlib.Path(_tkinter.__file__).resolve().is_relative_to(stdlib)
+          # Tk lives in the versioned distro stdlib, not dist-packages.
+          assert pathlib.Path(gui.__file__).resolve().is_relative_to(project)
+          assert pathlib.Path(monitor.__file__).resolve().is_relative_to(project)
+          assert tuple(map(int, psutil.__version__.split('.')[:2])) >= (5, 9)
+          root = tkinter.Tk()
+          root.withdraw()
+          root.update()
+          print('Tk', root.tk.call('info', 'patchlevel'), 'psutil', psutil.__version__)
+          root.destroy()
+          with patch.object(psutil, 'net_connections', return_value=[]) as observed:
+              assert monitor.collect_connections() == []
+              observed.assert_called_once_with(kind='inet')
+          # Run the real extracted launcher with explicitly injected dependency paths.
+          launcher = work / 'project/usr/bin/nyx-sentinel-preview'
+          sys.argv = [str(launcher), '--help']
+          try:
+              runpy.run_path(str(launcher), run_name='__main__')
+          except SystemExit as exc:
+              assert exc.code == 0
+          else:
+              raise AssertionError('launcher did not exit after help')
+          print('DISTRO_DEPENDENCY_EXTRACTED_ABI_PASS_NO_INSTALL_NO_NETWORK_OBSERVATION')
+          PY
