@@ -84,13 +84,45 @@ jobs:
           test "$(sha256sum /tmp/preview.deb | cut -d ' ' -f 1)" = 3693b3f868dcfea39ef36fbefe4d3d5de7249d732c2ea21c8197ff375e2e826c
           # Dependencies were installed in the disposable image; dpkg enforces them offline.
           DEBIAN_FRONTEND=noninteractive dpkg --install /tmp/preview.deb
-          test "$(dpkg-query -W -f='${db:Status-Status}' nyx-sentinel-preview)" = installed
-          test "$(dpkg-query -W -f='${Version}' nyx-sentinel-preview)" = 0.0.18-3
-          test -z "$(dpkg --verify nyx-sentinel-preview)"
+          status="$(dpkg-query -W -f='${db:Status-Status}' nyx-sentinel-preview)"
+          if [ "$status" != installed ]; then echo CONFIGURED_STATUS_FAILED; exit 1; fi
+          echo CONFIGURED_STATUS_PASS
+          version="$(dpkg-query -W -f='${Version}' nyx-sentinel-preview)"
+          if [ "$version" != 0.0.18-3 ]; then echo CONFIGURED_VERSION_FAILED; exit 1; fi
+          echo CONFIGURED_VERSION_PASS
+          if ! verification="$(dpkg --verify nyx-sentinel-preview 2>&1)"; then
+            echo CONFIGURED_DPKG_VERIFY_COMMAND_FAILED; exit 1
+          fi
+          if [ -n "$verification" ]; then
+            printf 'CONFIGURED_DPKG_VERIFY_NONEMPTY_LINES=%s\n' "$(printf '%s\n' "$verification" | wc -l)"
+            exit 1
+          fi
+          echo CONFIGURED_DPKG_VERIFY_PASS
+          # Compare every installed regular file with the exact digest-pinned archive.
+          /usr/bin/python3 -I - <<'PY'
+          import hashlib, pathlib, stat, subprocess, tarfile
+          with subprocess.Popen(['dpkg-deb', '--fsys-tarfile', '/tmp/preview.deb'], stdout=subprocess.PIPE) as proc:
+              count = 0
+              with tarfile.open(fileobj=proc.stdout, mode='r|*') as tar:
+                  for member in tar:
+                      if member.isdir():
+                          continue
+                      assert member.isfile(), 'unexpected archive member type'
+                      relative = pathlib.PurePosixPath(member.name)
+                      assert not relative.is_absolute() and '..' not in relative.parts
+                      installed = pathlib.Path('/') / relative
+                      assert installed.is_file() and not installed.is_symlink(), 'installed file absent or symlink'
+                      assert stat.S_IMODE(installed.stat().st_mode) == member.mode, 'installed file mode mismatch'
+                      assert hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(tar.extractfile(member).read()).digest(), 'installed file hash mismatch'
+                      count += 1
+              assert proc.wait() == 0, 'archive read failed'
+              assert count == 32, 'unexpected installed payload count'
+              print('CONFIGURED_EXACT_PAYLOAD_32_PASS')
+          PY
           echo CONFIGURED_PACKAGE_INTEGRITY_PASS
           runuser -u sentinel -- /usr/bin/nyx-sentinel-preview --help >/dev/null
           timeout 70s runuser -u sentinel -- dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' /bin/bash /tmp/menu.sh
-          apt-get -y --no-download purge nyx-sentinel-preview
+          dpkg --purge nyx-sentinel-preview
           test ! -e /usr/bin/nyx-sentinel-preview
           test ! -e /usr/share/applications/nyx-sentinel-preview.desktop
           test "$(cat /home/sentinel/.local/share/nyx-sentinel/ci-marker)" = preserve
