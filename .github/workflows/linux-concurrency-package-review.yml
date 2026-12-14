@@ -1,0 +1,93 @@
+name: Sentinel latest Linux monitor package review (offline)
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths: ['.github/workflows/linux-concurrency-package-review.yml']
+permissions:
+  contents: read
+jobs:
+  extracted-linux-concurrency:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Build exact reviewed monitor-only DEB twice and verify extracted payload
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pin=b3c167af84f3c854582d7a18ad5f101246b0f3c6
+          git merge-base --is-ancestor "$pin" HEAD
+          test "$(git diff --name-only "$pin" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/linux-concurrency-package-review.yml .github/workflows/public-openssl-patch-candidate.yml)"
+          work="$RUNNER_TEMP/sentinel-latest-linux-review"
+          mkdir "$work"
+          epoch="$(git show -s --format=%ct "$pin")"
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/first" --epoch "$epoch"
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/second" --epoch "$epoch"
+          deb="$work/first/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          cmp "$deb" "$work/second/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          echo LINUX_DEB_REPRODUCIBLE_SAME_RUN_PASS
+          sha256sum "$deb"
+          test "$(dpkg-deb -f "$deb" Package)" = nyx-sentinel-preview
+          test "$(dpkg-deb -f "$deb" Architecture)" = amd64
+          test "$(dpkg-deb -f "$deb" Depends)" = 'python3 (>= 3.11), python3-tk, python3-psutil (>= 5.9), iproute2'
+          dpkg-deb -e "$deb" "$work/control"
+          test "$(find "$work/control" -maxdepth 1 -type f -printf '%f\n')" = control
+          dpkg-deb -x "$deb" "$work/extracted"
+          /usr/bin/python3 -I -B - "$work/extracted" <<'PY'
+          import pathlib, runpy, sys
+          root = pathlib.Path(sys.argv[1]).resolve()
+          src = pathlib.Path.cwd()
+          lib = root / 'usr/lib/nyx-sentinel-preview/nyx_sentinel'
+          spec = runpy.run_path(str(src / 'packaging/linux/build_deb.py'))
+          allowed = {name + '.py' for name in spec['MODULES']} | {'assets/' + name for name in spec['ASSETS']}
+          actual = {p.relative_to(lib).as_posix() for p in lib.rglob('*') if p.is_file()}
+          assert actual == allowed and {'country.py', '__main__.py', 'gui.py'} <= actual
+          assert not any(p.is_symlink() for p in root.rglob('*'))
+          for name in sorted(actual):
+              assert (lib / name).read_bytes() == (src / 'nyx_sentinel' / name).read_bytes()
+          for name, packaged in [('LICENSE', 'LICENSE'), ('EULA.txt', 'EULA.txt'), ('USER-GUIDE.md', 'README.md')]:
+              assert (src / name).read_bytes() == (root / 'usr/share/doc/nyx-sentinel-preview' / packaged).read_bytes()
+          assert {p.relative_to(root).as_posix() for p in root.rglob('*') if p.is_file() and p.stat().st_mode & 0o111} == {'usr/bin/nyx-sentinel-preview'}
+          assert not any(p.suffix in {'.service', '.socket', '.so'} for p in root.rglob('*'))
+          print('LINUX_EXACT_EXTRACTED_PAYLOAD_PASS', len(actual))
+          PY
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - name: Exercise extracted CLI concurrency and mandatory Tk monitor regression
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          work="$RUNNER_TEMP/sentinel-latest-linux-review"
+          lib="$work/extracted/usr/lib/nyx-sentinel-preview"
+          mkdir "$work/home" "$work/empty"
+          export HOME="$work/home" XDG_DATA_HOME="$work/home/data" XDG_CONFIG_HOME="$work/home/config"
+          export NYX_REQUIRE_TK_TEST=1 PYTHONPATH="$lib" PYTHONDONTWRITEBYTECODE=1
+          export PYTHONNOUSERSITE=1
+          tests="$GITHUB_WORKSPACE/tests"
+          cd "$work/empty"
+          python -B -c 'from pathlib import Path; import os, nyx_sentinel.country, nyx_sentinel.__main__; root=Path(os.environ["PYTHONPATH"]).resolve(); assert all(Path(m.__file__).resolve().is_relative_to(root) for m in (nyx_sentinel.country, nyx_sentinel.__main__))'
+          python -B "$tests/test_country_stage_concurrency.py" -v
+          command -v xvfb-run
+          command -v xauth
+          xvfb-run -a python -I -B - "$lib" "$tests/test_country_search_desktop.py" <<'PY'
+          import pathlib, runpy, sys
+          lib = pathlib.Path(sys.argv[1]).resolve()
+          tests = pathlib.Path(sys.argv[2]).resolve()
+          sys.path.insert(0, str(lib))
+          from nyx_sentinel import gui
+          assert pathlib.Path(gui.__file__).resolve().is_relative_to(lib)
+          sys.argv = [str(tests), '-v']
+          runpy.run_path(str(tests), run_name='__main__')
+          PY
+          echo LINUX_EXTRACTED_CLI_AND_TK_PASS_NO_INSTALL_NO_NATIVE_EXECUTION_NO_ARTIFACT_UPLOAD
