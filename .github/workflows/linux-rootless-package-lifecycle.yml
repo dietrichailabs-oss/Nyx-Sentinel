@@ -1,0 +1,88 @@
+name: Sentinel rootless alternate-root package lifecycle
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths: ['.github/workflows/linux-rootless-package-lifecycle.yml']
+permissions:
+  contents: read
+jobs:
+  alternate-root:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Rootless package-manager unpack, dependency refusal and removal
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pin=b3c167af84f3c854582d7a18ad5f101246b0f3c6
+          git merge-base --is-ancestor "$pin" HEAD
+          test "$(git diff --name-only "$pin" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/linux-concurrency-package-review.yml .github/workflows/linux-rootless-package-lifecycle.yml .github/workflows/public-openssl-patch-candidate.yml)"
+          work="$(mktemp -d "$RUNNER_TEMP/sentinel-rootless.XXXXXXXX")"
+          root="$work/root"
+          db="$root/var/lib/dpkg"
+          mkdir -p "$db" "$work/home/data" "$work/home/config" "$work/empty"
+          export HOME="$work/home" XDG_DATA_HOME="$work/home/data" XDG_CONFIG_HOME="$work/home/config"
+          unset DPKG_ROOT DPKG_ADMINDIR
+          touch "$db/status"
+          printf 'retained-user-data\n' > "$HOME/data/owner-marker"
+          sha256sum "$HOME/data/owner-marker" > "$work/user.sha256"
+          sha256sum /var/lib/dpkg/status > "$work/host-status.sha256"
+          epoch="$(git show -s --format=%ct "$pin")"
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/build" --epoch "$epoch"
+          deb="$work/build/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          test "$(dpkg-deb -f "$deb" Package)" = nyx-sentinel-preview
+          test "$(dpkg-deb -f "$deb" Depends)" = 'python3 (>= 3.11), python3-tk, python3-psutil (>= 5.9), iproute2'
+          dpkg-deb -e "$deb" "$work/control"
+          test "$(find "$work/control" -maxdepth 1 -type f -printf '%f\n')" = control
+          test "$(find "$work/control" -mindepth 1 | wc -l)" -eq 1
+          dpkg-deb -x "$deb" "$work/reference"
+          /usr/bin/python3 -I -B - "$work/reference" <<'PY'
+          import pathlib, stat, sys
+          root = pathlib.Path(sys.argv[1])
+          for p in root.rglob('*'):
+              assert not p.is_symlink() and (p.is_dir() or p.is_file())
+              assert not p.stat().st_mode & (stat.S_ISUID | stat.S_ISGID)
+              assert p.relative_to(root).parts[0] == 'usr'
+          PY
+          d=(dpkg --root="$root" --admindir="$db" --log="$work/dpkg.log" --force-not-root --no-triggers)
+          "${d[@]}" --unpack "$deb"
+          test "$(dpkg-query --admindir="$db" -W -f='${Status}' nyx-sentinel-preview)" = 'install ok unpacked'
+          diff -r "$work/reference/usr" "$root/usr"
+          dpkg-query --admindir="$db" -L nyx-sentinel-preview > "$work/owned.txt"
+          /usr/bin/python3 -I -B - "$root" "$work/owned.txt" <<'PY'
+          import pathlib, sys
+          root = pathlib.Path(sys.argv[1])
+          owned = set(pathlib.Path(sys.argv[2]).read_text().splitlines())
+          files = {'/' + p.relative_to(root).as_posix() for p in (root / 'usr').rglob('*') if p.is_file()}
+          assert files <= owned and '/usr/bin/nyx-sentinel-preview' in files
+          print('ALTERNATE_ROOT_OWNERSHIP_PASS', len(files))
+          PY
+          cd "$work/empty"
+          /usr/bin/python3 -I -B "$root/usr/bin/nyx-sentinel-preview" --help > "$work/help.txt"
+          grep -F 'no firewall enforcement' "$work/help.txt"
+          if grep -Fq 'lab-desktop' "$work/help.txt"; then exit 1; fi
+          echo SYSTEM_PYTHON_PACKAGED_LAUNCHER_HELP_PASS
+          # Empty alternate root deliberately lacks dependencies. No force-depends.
+          if "${d[@]}" --configure nyx-sentinel-preview > "$work/configure.txt" 2>&1; then
+            echo UNEXPECTED_CONFIGURATION_WITHOUT_DEPENDENCIES
+            exit 1
+          fi
+          grep -F 'dependency problems' "$work/configure.txt"
+          test "$(dpkg-query --admindir="$db" -W -f='${Status}' nyx-sentinel-preview)" = 'install ok unpacked'
+          echo MISSING_DEPENDENCIES_REFUSED_PASS
+          "${d[@]}" --purge nyx-sentinel-preview
+          test -z "$(find "$root/usr" -type f -print 2>/dev/null || true)"
+          test ! -e "$root/usr/bin/nyx-sentinel-preview"
+          sha256sum -c "$work/user.sha256"
+          sha256sum -c "$work/host-status.sha256"
+          echo ALTERNATE_ROOT_PURGE_PASS_USER_DATA_AND_HOST_DATABASE_UNCHANGED
+          echo NO_HOST_INSTALL_NO_ELEVATION_NO_GUI_NO_NATIVE_EXECUTION_NO_ARTIFACT_UPLOAD
