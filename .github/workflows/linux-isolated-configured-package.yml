@@ -1,0 +1,105 @@
+name: Sentinel isolated Ubuntu configured package and menu launch
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths: ['.github/workflows/linux-isolated-configured-package.yml']
+permissions:
+  contents: read
+jobs:
+  configured:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Configure and launch exact package in disposable offline container
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pin=b3c167af84f3c854582d7a18ad5f101246b0f3c6
+          git merge-base --is-ancestor "$pin" HEAD
+          test "$(git diff --name-only "$pin" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/linux-concurrency-package-review.yml .github/workflows/linux-cross-run-package-identity.yml .github/workflows/linux-isolated-configured-package.yml .github/workflows/linux-rootless-package-lifecycle.yml .github/workflows/public-openssl-patch-candidate.yml)"
+          work="$(mktemp -d "$RUNNER_TEMP/sentinel-configured.XXXXXXXX")"
+          tag="sentinel-configured:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          export LC_ALL=C TZ=UTC
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/build" --epoch "$(git show -s --format=%ct "$pin")"
+          deb="$work/build/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          test "$(sha256sum "$deb" | cut -d ' ' -f 1)" = 3693b3f868dcfea39ef36fbefe4d3d5de7249d732c2ea21c8197ff375e2e826c
+          mkdir "$work/context"
+          cp "$deb" "$work/context/preview.deb"
+          cat >"$work/context/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-tk python3-psutil iproute2 libglib2.0-bin dbus-daemon xvfb xauth xdotool openbox procps x11-utils && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -s /bin/bash sentinel
+          COPY preview.deb /tmp/preview.deb
+          COPY lifecycle.sh menu.sh /tmp/
+          DOCKER
+          cat >"$work/context/menu.sh" <<'MENU'
+          #!/bin/bash
+          set -euo pipefail
+          test "$(id -u)" -ne 0
+          export XDG_DATA_HOME="$HOME/.local/share" XDG_CONFIG_HOME="$HOME/.config"
+          export XDG_RUNTIME_DIR="$HOME/runtime"
+          mkdir -p "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME/nyx-sentinel"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          printf 'preserve\n' >"$XDG_DATA_HOME/nyx-sentinel/ci-marker"
+          openbox >/tmp/sentinel-openbox.log 2>&1 &
+          wm=$!
+          trap 'kill "$wm" 2>/dev/null || true' EXIT
+          for i in $(seq 1 50); do
+            if xdotool getwindowfocus >/dev/null 2>&1 && xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id'; then break; fi
+            sleep .1
+          done
+          xprop -root _NET_SUPPORTING_WM_CHECK | grep -q 'window id'
+          gio launch /usr/share/applications/nyx-sentinel-preview.desktop
+          windows="$(timeout 30s xdotool search --sync --onlyvisible --name '^Nyx Sentinel')"
+          window="$(printf '%s\n' "$windows" | sed -n '1p')"
+          test -n "$window"
+          pattern='^/usr/bin/python3 -I /usr/bin/nyx-sentinel-preview gui$'
+          pgrep -u "$(id -u)" -f "$pattern" >/dev/null
+          xdotool windowactivate --sync "$window"
+          xdotool key alt+F4
+          for i in $(seq 1 100); do
+            if ! pgrep -u "$(id -u)" -f "$pattern" >/dev/null; then break; fi
+            sleep .1
+          done
+          if pgrep -u "$(id -u)" -f "$pattern" >/dev/null; then echo MENU_GRACEFUL_EXIT_FAILED; exit 1; fi
+          echo INSTALLED_DESKTOP_ENTRY_GUI_AND_GRACEFUL_EXIT_PASS
+          MENU
+          cat >"$work/context/lifecycle.sh" <<'LIFECYCLE'
+          #!/bin/bash
+          set -euo pipefail
+          test -f /.dockerenv
+          test "$(id -u)" -eq 0
+          test "$(cat /sys/class/net/lo/type)" = 772
+          test "$(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n')" = lo
+          test "$(sha256sum /tmp/preview.deb | cut -d ' ' -f 1)" = 3693b3f868dcfea39ef36fbefe4d3d5de7249d732c2ea21c8197ff375e2e826c
+          DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends install /tmp/preview.deb
+          test "$(dpkg-query -W -f='${db:Status-Status}' nyx-sentinel-preview)" = installed
+          test "$(dpkg-query -W -f='${Version}' nyx-sentinel-preview)" = 0.0.18-3
+          test -z "$(dpkg --verify nyx-sentinel-preview)"
+          echo CONFIGURED_PACKAGE_INTEGRITY_PASS
+          runuser -u sentinel -- /usr/bin/nyx-sentinel-preview --help >/dev/null
+          timeout 70s runuser -u sentinel -- dbus-run-session -- xvfb-run -a -s '-screen 0 1280x900x24' /bin/bash /tmp/menu.sh
+          apt-get -y --no-download purge nyx-sentinel-preview
+          test ! -e /usr/bin/nyx-sentinel-preview
+          test ! -e /usr/share/applications/nyx-sentinel-preview.desktop
+          test "$(cat /home/sentinel/.local/share/nyx-sentinel/ci-marker)" = preserve
+          echo CONFIGURED_PACKAGE_PURGE_AND_USER_DATA_PASS
+          LIFECYCLE
+          docker pull ubuntu:24.04
+          docker image inspect ubuntu:24.04 --format '{{index .RepoDigests 0}}'
+          docker build --pull=false -t "$tag" "$work/context"
+          # No host mounts, no host network, no privileged mode or NET_ADMIN.
+          # Root is confined to the container for package-manager operations;
+          # the launcher and graphical session run as an ordinary user.
+          docker run --rm --network none --cap-drop NET_RAW --security-opt no-new-privileges "$tag" /bin/bash /tmp/lifecycle.sh
+          echo ISOLATED_CONFIGURED_PACKAGE_MENU_LIFECYCLE_PASS
