@@ -1,0 +1,65 @@
+name: Sentinel independent-run Linux package identity
+on:
+  push:
+    branches: [engineering/desktop-registry-integration-review]
+    paths: ['.github/workflows/linux-cross-run-package-identity.yml']
+permissions:
+  contents: read
+jobs:
+  identity:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/desktop-registry-integration-review' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify independent build against prior run and desktop entry contract
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          pin=b3c167af84f3c854582d7a18ad5f101246b0f3c6
+          git merge-base --is-ancestor "$pin" HEAD
+          test "$(git diff --name-only "$pin" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/linux-concurrency-package-review.yml .github/workflows/linux-cross-run-package-identity.yml .github/workflows/linux-rootless-package-lifecycle.yml .github/workflows/public-openssl-patch-candidate.yml)"
+          work="$(mktemp -d "$RUNNER_TEMP/sentinel-independent-identity.XXXXXXXX")"
+          export LC_ALL=C TZ=UTC
+          umask 077
+          epoch="$(git show -s --format=%ct "$pin")"
+          dpkg-deb --version | head -n 1
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/build" --epoch "$epoch"
+          deb="$work/build/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          # Exact digest emitted by completed public run 49187278837, job 151313827705.
+          expected=3693b3f868dcfea39ef36fbefe4d3d5de7249d732c2ea21c8197ff375e2e826c
+          actual="$(sha256sum "$deb" | cut -d ' ' -f 1)"
+          printf 'INDEPENDENT_BUILD_SHA256=%s\n' "$actual"
+          test "$actual" = "$expected"
+          echo CROSS_RUN_DEB_IDENTITY_PASS
+          dpkg-deb -x "$deb" "$work/root"
+          /usr/bin/python3 -I -B - "$work/root" <<'PY'
+          import configparser, pathlib, stat, sys
+          root = pathlib.Path(sys.argv[1])
+          desktop = root / 'usr/share/applications/nyx-sentinel-preview.desktop'
+          config = configparser.ConfigParser(interpolation=None)
+          with desktop.open(encoding='utf-8') as stream:
+              config.read_file(stream)
+          assert config.sections() == ['Desktop Entry']
+          entry = config['Desktop Entry']
+          assert entry['Type'] == 'Application'
+          assert entry['Exec'] == '/usr/bin/nyx-sentinel-preview gui'
+          assert entry['Icon'] == 'nyx-sentinel-preview'
+          assert entry.getboolean('Terminal') is False
+          assert 'Network' in entry['Categories'].split(';')
+          assert not any(key in entry for key in ('DBusActivatable', 'Actions', 'X-GNOME-Autostart-enabled'))
+          launcher = root / 'usr/bin/nyx-sentinel-preview'
+          icon = root / 'usr/share/pixmaps/nyx-sentinel-preview.png'
+          assert launcher.is_file() and stat.S_IMODE(launcher.stat().st_mode) == 0o755
+          assert icon.read_bytes().startswith(b'\x89PNG\r\n\x1a\n')
+          assert stat.S_IMODE(desktop.stat().st_mode) == 0o644
+          print('STATIC_DESKTOP_ENTRY_LAUNCHER_ICON_CONTRACT_PASS')
+          PY
+          echo NO_HOST_INSTALL_NO_GUI_NO_NATIVE_EXECUTION_NO_ARTIFACT_UPLOAD
