@@ -13,7 +13,7 @@ After explicit authorization, on a disposable target host, verify the exact
 artifact SHA-256 from the engineering manifest, then run:
 
 ```sh
-sudo apt install ./nyx-sentinel-preview_0.0.18-3_amd64.deb
+sudo apt install ./nyx-sentinel-preview_0.0.18-4_amd64.deb
 ```
 
 Launch as a regular user, never with sudo: `nyx-sentinel-preview` opens the GUI.
