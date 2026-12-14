@@ -1,0 +1,139 @@
+name: Sentinel isolated Linux package revision upgrade
+on:
+  push:
+    branches: [engineering/linux-preview-revision-upgrade]
+    paths: ['.github/workflows/linux-preview-revision-upgrade.yml']
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel' && github.ref == 'refs/heads/engineering/linux-preview-revision-upgrade' && github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Verify real version transition and retained local feed in disposable offline container
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          test "$(id -u)" -ne 0
+          test "$(uname -m)" = x86_64
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          base=c0209df3ecff909074084285ba50fd507df4f5f3
+          old=26687632c59d895209bfcefbc706a637aedc1a5b
+          product=b3c167af84f3c854582d7a18ad5f101246b0f3c6
+          git merge-base --is-ancestor "$base" HEAD
+          test "$(git diff --name-only "$base" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/linux-preview-revision-upgrade.yml packaging/linux/INSTALL.md packaging/linux/build_deb.py)"
+          git diff --exit-code "$product" HEAD -- nyx_sentinel pyproject.toml
+          work="$(mktemp -d "$RUNNER_TEMP/sentinel-upgrade.XXXXXXXX")"
+          tag="sentinel-upgrade:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          trap 'docker image rm "$tag" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
+          export LC_ALL=C TZ=UTC
+          mkdir "$work/old-source" "$work/context"
+          git archive "$old" | tar -x -C "$work/old-source"
+          /usr/bin/python3 -I -B "$work/old-source/packaging/linux/build_deb.py" "$work/old-build" --epoch "$(git show -s --format=%ct "$old")"
+          /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/new-build" --epoch "$(git show -s --format=%ct "$product")"
+          previous="$work/old-build/nyx-sentinel-preview_0.0.18-3_amd64.deb"
+          successor="$work/new-build/nyx-sentinel-preview_0.0.18-4_amd64.deb"
+          test "$(sha256sum "$previous" | cut -d ' ' -f 1)" = 54d505fe3a668bb707a7999ae15f2a562e8a49a88a2dca47d79277af93e87fd4
+          test "$(dpkg-deb -f "$previous" Version)" = 0.0.18-3
+          test "$(dpkg-deb -f "$successor" Version)" = 0.0.18-4
+          dpkg --compare-versions "$(dpkg-deb -f "$successor" Version)" gt "$(dpkg-deb -f "$previous" Version)"
+          for archive in "$previous" "$successor"; do
+            test "$(dpkg-deb -f "$archive" Package)" = nyx-sentinel-preview
+            test "$(dpkg-deb -f "$archive" Architecture)" = amd64
+            mkdir "$work/control"
+            dpkg-deb -e "$archive" "$work/control"
+            test "$(find "$work/control" -mindepth 1 -printf '%P\n')" = control
+            rm -r "$work/control"
+          done
+          printf 'REVISION_CANDIDATE_SHA256=%s\n' "$(sha256sum "$successor" | cut -d ' ' -f 1)"
+          cp "$previous" "$work/context/old.deb"
+          cp "$successor" "$work/context/new.deb"
+          cat >"$work/context/Dockerfile" <<'DOCKER'
+          FROM ubuntu:24.04
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends python3 python3-tk python3-psutil iproute2 && rm -rf /var/lib/apt/lists/*
+          RUN useradd -m -s /bin/bash sentinel
+          COPY old.deb new.deb lifecycle.sh state.py /tmp/
+          DOCKER
+          cat >"$work/context/state.py" <<'PY'
+          import hashlib, pathlib, sys
+          sys.path.insert(0, '/usr/lib/nyx-sentinel-preview')
+          from nyx_sentinel.feeds import FeedStore
+          store = FeedStore()
+          feed, raw = store.get('upgrade-fixture')
+          assert feed.source_id == 'upgrade-fixture'
+          assert feed.records == 1
+          assert raw == b'8.8.4.4/32\n'
+          assert feed.sha256 == hashlib.sha256(raw).hexdigest()
+          assert store.index('upgrade-fixture').lookup('8.8.4.4')
+          assert not store.index('upgrade-fixture').lookup('8.8.4.5')
+          print('STORED_OFFLINE_FEED_READ_PASS')
+          PY
+          cat >"$work/context/lifecycle.sh" <<'LIFECYCLE'
+          #!/bin/bash
+          set -euo pipefail
+          test -f /.dockerenv
+          test "$(id -u)" -eq 0
+          test "$(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n')" = lo
+          test "$(cat /sys/class/net/lo/type)" = 772
+          install_package() {
+            DEBIAN_FRONTEND=noninteractive dpkg --path-include='/usr/share/doc/nyx-sentinel-preview/*' --install "$1"
+            test "$(dpkg-query -W -f='${db:Status-Status}' nyx-sentinel-preview)" = installed
+            test "$(dpkg-query -W -f='${Version}' nyx-sentinel-preview)" = "$2"
+            test -z "$(dpkg --verify nyx-sentinel-preview)"
+          }
+          state() {
+            runuser -u sentinel -- env XDG_DATA_HOME=/home/sentinel/.local/share /usr/bin/python3 -I -B /tmp/state.py
+          }
+          snapshot() {
+            find /home/sentinel/.local/share/nyx-sentinel -type f -print0 | sort -z | xargs -0 sha256sum
+          }
+          install_package /tmp/old.deb 0.0.18-3
+          printf '8.8.4.4/32\n' >/tmp/synthetic.cidr
+          chmod 644 /tmp/synthetic.cidr
+          runuser -u sentinel -- env XDG_DATA_HOME=/home/sentinel/.local/share /usr/bin/nyx-sentinel-preview import upgrade-fixture /tmp/synthetic.cidr --format cidr --provider 'offline synthetic fixture' --license 'test-only'
+          state
+          snapshot >/tmp/before
+          test -s /tmp/before
+          install_package /tmp/new.deb 0.0.18-4
+          state
+          snapshot >/tmp/after
+          cmp /tmp/before /tmp/after
+          /usr/bin/python3 -I - <<'PY'
+          import hashlib, pathlib, stat, subprocess, tarfile
+          with subprocess.Popen(['dpkg-deb', '--fsys-tarfile', '/tmp/new.deb'], stdout=subprocess.PIPE) as proc:
+              count = 0
+              with tarfile.open(fileobj=proc.stdout, mode='r|*') as tar:
+                  for member in tar:
+                      if member.isdir():
+                          continue
+                      assert member.isfile()
+                      relative = pathlib.PurePosixPath(member.name)
+                      assert not relative.is_absolute() and '..' not in relative.parts
+                      installed = pathlib.Path('/') / relative
+                      assert installed.is_file() and not installed.is_symlink()
+                      assert stat.S_IMODE(installed.stat().st_mode) == member.mode
+                      assert hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(tar.extractfile(member).read()).digest()
+                      count += 1
+              assert proc.wait() == 0
+              assert count == 32
+              print('UPGRADE_EXACT_PAYLOAD_32_PASS')
+          PY
+          runuser -u sentinel -- /usr/bin/nyx-sentinel-preview --help >/dev/null
+          dpkg --purge nyx-sentinel-preview
+          test ! -e /usr/bin/nyx-sentinel-preview
+          test ! -e /usr/share/applications/nyx-sentinel-preview.desktop
+          snapshot >/tmp/purged
+          cmp /tmp/before /tmp/purged
+          echo VERSION_UPGRADE_AND_FEED_PRESERVATION_PASS
+          LIFECYCLE
+          docker pull ubuntu:24.04
+          docker image inspect ubuntu:24.04 --format '{{index .RepoDigests 0}}'
+          docker build --pull=false -t "$tag" "$work/context"
+          docker run --rm --network none --cap-drop NET_RAW --security-opt no-new-privileges "$tag" /bin/bash /tmp/lifecycle.sh
+          echo ISOLATED_REVISION_UPGRADE_PASS
