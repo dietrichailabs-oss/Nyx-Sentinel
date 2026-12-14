@@ -82,7 +82,8 @@ jobs:
           test "$(cat /sys/class/net/lo/type)" = 772
           test "$(find /sys/class/net -mindepth 1 -maxdepth 1 -printf '%f\n')" = lo
           test "$(sha256sum /tmp/preview.deb | cut -d ' ' -f 1)" = 3693b3f868dcfea39ef36fbefe4d3d5de7249d732c2ea21c8197ff375e2e826c
-          DEBIAN_FRONTEND=noninteractive apt-get -y --no-download --no-install-recommends install /tmp/preview.deb
+          # Dependencies were installed in the disposable image; dpkg enforces them offline.
+          DEBIAN_FRONTEND=noninteractive dpkg --install /tmp/preview.deb
           test "$(dpkg-query -W -f='${db:Status-Status}' nyx-sentinel-preview)" = installed
           test "$(dpkg-query -W -f='${Version}' nyx-sentinel-preview)" = 0.0.18-3
           test -z "$(dpkg --verify nyx-sentinel-preview)"
