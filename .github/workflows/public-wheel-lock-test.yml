@@ -1,0 +1,91 @@
+name: Sentinel public wheel lock Windows regression (dependencies only)
+on:
+  push:
+    branches: [review/windows-public-wheel-lock-test]
+    paths: ['.github/workflows/public-wheel-lock-test.yml']
+permissions:
+  contents: read
+jobs:
+  exact-wheel-install:
+    if: github.repository == 'dietrichailabs-oss/Nyx-Sentinel'
+    runs-on: windows-2022
+    timeout-minutes: 12
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.14.10'
+          architecture: x64
+      - name: Verify exact public build inputs and exercise offline hash enforcement
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if ($env:RUNNER_ENVIRONMENT -ne 'github-hosted' -or $env:GITHUB_REF -ne 'refs/heads/review/windows-public-wheel-lock-test' -or $env:GITHUB_REPOSITORY -ne 'dietrichailabs-oss/Nyx-Sentinel') { throw 'unexpected runner' }
+          python -I -c "import sys,struct; assert sys.version_info[:3]==(3,14,10) and struct.calcsize('P')==8"
+          if ($LASTEXITCODE) { throw 'runtime mismatch' }
+          $root = Join-Path $env:RUNNER_TEMP 'sentinel public wheel lock'
+          if (Test-Path -LiteralPath $root) { throw 'unexpected existing workspace' }
+          $null = New-Item -ItemType Directory -Path $root
+          $wheels = Join-Path $root 'wheels'
+          $venv = Join-Path $root 'venv'
+          python -m venv $venv
+          if ($LASTEXITCODE) { throw 'venv failed' }
+          $py = Join-Path $venv 'Scripts/python.exe'
+          $deps = @('altgraph==0.17.4','packaging==24.2','pefile==2023.2.7','psutil==7.2.2','pyinstaller-hooks-contrib==2026.10','pyinstaller==6.22.3','pywin32-ctypes==0.2.3','setuptools==84.2.1')
+          $expected = @{
+            'altgraph-0.17.4-py2.py3-none-any.whl' = '642743b4750de17e655e6711601b077bc6598dbfa3ba5fa2b2a35ce12b508dff'
+            'packaging-24.2-py3-none-any.whl' = '09abb1bccd265c01f4a3aa3f7a7db064b36514d2cba19a2f694fe6150451a759'
+            'pefile-2023.2.7-py3-none-any.whl' = 'da185cd2af68c08a6cd4481f7325ed600a88f6a813bad9dea07ab3ef73d8d8d6'
+            'psutil-7.2.2-cp37-abi3-win_amd64.whl' = 'eb7e81434c8d223ec4a219b5fc1c47d0417b12be7ea866e24fb5ad6e84b3d988'
+            'pyinstaller_hooks_contrib-2026.10-py3-none-any.whl' = 'dfc3cde20a7ce6c92e803016e66eed4b7050467e2c5f886a3745d89b258c6d6d'
+            'pyinstaller-6.22.3-py3-none-win_amd64.whl' = '500bd58c7bf7e584a8435adccbd763a0b918d5c12b08d74ff50fd79b2915458b'
+            'pywin32_ctypes-0.2.3-py3-none-any.whl' = '8a1513379d709975552d202d942d9837758905c8d01eb82b8bcc30918929e7b8'
+            'setuptools-84.2.1-py3-none-any.whl' = 'ca140b45d5325a9478f880e351484f62fef15f336462e449ca0c03c873d589c2'
+          }
+          & $py -m pip --isolated download --only-binary=:all: --no-deps --no-cache-dir --index-url https://pypi.org/simple --dest $wheels @deps
+          if ($LASTEXITCODE) { throw 'public wheel download failed' }
+          $entries = @(Get-ChildItem -LiteralPath $wheels -Force)
+          if ($entries.Count -ne $expected.Count) { throw 'unexpected inventory count' }
+          foreach ($item in $entries) {
+            if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not ($expected.Keys -ccontains $item.Name)) { throw 'unexpected inventory entry' }
+            if ((Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expected[$item.Name]) { throw 'wheel digest mismatch' }
+          }
+          $lock = Join-Path $root 'requirements.lock'
+          # Use file URIs so pip's requirements parser handles a directory with spaces.
+          $lines = foreach ($name in ($expected.Keys | Sort-Object)) {
+            $uri = ([Uri](Join-Path $wheels $name)).AbsoluteUri
+            "$uri --hash=sha256:$($expected[$name])"
+          }
+          Set-Content -LiteralPath $lock -Value $lines -Encoding utf8
+          Write-Output 'PUBLIC_WHEEL_INVENTORY=PASS count=8'
+          $install = @('-m','pip','--isolated','install','--require-hashes','--no-index','--no-deps','--only-binary=:all:','--no-cache-dir','--force-reinstall','-r',$lock)
+          & $py @install
+          if ($LASTEXITCODE) { throw 'hash-pinned offline installation failed' }
+          & $py -m pip check
+          if ($LASTEXITCODE) { throw 'dependency consistency check failed' }
+          $verify = @'
+          from importlib.metadata import version
+          expected = dict(altgraph="0.17.4", packaging="24.2", pefile="2023.2.7", psutil="7.2.2", **{"pyinstaller-hooks-contrib":"2026.10", "pyinstaller":"6.22.3", "pywin32-ctypes":"0.2.3", "setuptools":"84.2.1"})
+          assert all(version(k) == v for k,v in expected.items())
+          print("INSTALLED_EXACT_VERSIONS=PASS count=8")
+          '@
+          & $py -I -c $verify
+          if ($LASTEXITCODE) { throw 'version verification failed' }
+          $fixture = Join-Path $wheels 'altgraph-0.17.4-py2.py3-none-any.whl'
+          $original = [IO.File]::ReadAllBytes($fixture)
+          $before = & $py -I -c "from importlib.metadata import distribution; import hashlib; p=distribution('altgraph').locate_file('altgraph/__init__.py'); print(hashlib.sha256(p.read_bytes()).hexdigest())"
+          if ($LASTEXITCODE -or $before -cnotmatch '^[a-f0-9]{64}$') { throw 'installed fixture readback failed' }
+          try {
+            $modified = [byte[]]$original.Clone()
+            $modified[0] = $modified[0] -bxor 1
+            [IO.File]::WriteAllBytes($fixture,$modified)
+            $output = & $py @install 2>&1 | Out-String
+            if ($LASTEXITCODE -eq 0 -or $output -notmatch 'DO NOT MATCH THE HASHES') { throw 'expected pip hash refusal absent' }
+            $after = & $py -I -c "from importlib.metadata import distribution; import hashlib; p=distribution('altgraph').locate_file('altgraph/__init__.py'); print(hashlib.sha256(p.read_bytes()).hexdigest())"
+            if ($LASTEXITCODE -or $after -cne $before) { throw 'installed fixture changed' }
+            & $py -I -c $verify
+            if ($LASTEXITCODE) { throw 'installed versions changed' }
+            Write-Output 'ALTERED_WHEEL_REFUSED=PASS installed_fixture_unchanged=PASS'
+          } finally {
+            [IO.File]::WriteAllBytes($fixture,$original)
+          }
+          Write-Output 'SCOPE=PUBLIC_DEPENDENCY_REGRESSION_ONLY PRODUCT_EXECUTION=NOT_RUN ARTIFACT_UPLOAD=NOT_REQUESTED RELEASE=BLOCKED'
