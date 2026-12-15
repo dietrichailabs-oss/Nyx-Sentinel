@@ -36,7 +36,7 @@ def build(output: Path, *, epoch: int):
         raise ValueError('invalid reproducibility epoch')
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    target = output / f'{PACKAGE}_{version}-4_amd64.deb'
+    target = output / f'{PACKAGE}_{version}-5_amd64.deb'
     if target.exists():
         raise FileExistsError(f'refusing to overwrite {target}')
     dpkg = shutil.which('dpkg-deb')
@@ -60,12 +60,13 @@ def build(output: Path, *, epoch: int):
         doc = staging / 'usr/share/doc' / PACKAGE
         copy_file(local / 'copyright', doc / 'copyright')
         copy_file(local / 'INSTALL.md', doc / 'INSTALL.md')
-        for src, name in (('LICENSE', 'LICENSE'), ('EULA.txt', 'EULA.txt'), ('USER-GUIDE.md', 'README.md')):
+        for src, name in (('LICENSE', 'LICENSE'), ('EULA.txt', 'EULA.txt'), ('USER-GUIDE.md', 'README.md'),
+                          ('docs/DEPENDENCIES.md', 'DEPENDENCIES.md')):
             copy_file(SOURCE / src, doc / name)
         size = (sum(p.stat().st_size for p in staging.rglob('*') if p.is_file()) + 1023) // 1024
         control = meta / 'control'
         control.write_text(f'''Package: {PACKAGE}
-Version: {version}-4
+Version: {version}-5
 Section: net
 Priority: optional
 Architecture: amd64
