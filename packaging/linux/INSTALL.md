@@ -9,17 +9,21 @@ Target: Ubuntu 24.04 / Lubuntu 26.04 amd64. Native distro install/upgrade/remove
 and desktop menu integration remain to be verified on controlled target hosts.
 System dependencies: Python 3.11+, Tk, psutil and iproute2, supplied by the distro.
 
-After explicit authorization, on a disposable target host, verify the exact
-artifact SHA-256 from the engineering manifest, then run:
+Revision -5 is a proposed, unbuilt successor; redistribution and installation
+remain held pending data-license disposition and exact package acceptance.
+Do not use a historical archive as a substitute. Only after explicit authorization,
+on a disposable target host, verify the exact approved artifact SHA-256 from the
+engineering manifest, then run:
 
 ```sh
-sudo apt install ./nyx-sentinel-preview_0.0.18-4_amd64.deb
+sudo apt install ./nyx-sentinel-preview_0.0.18-5_amd64.deb
 ```
 
 Launch as a regular user, never with sudo: `nyx-sentinel-preview` opens the GUI.
 `nyx-sentinel-preview --help` lists the offline CLI commands. The desktop menu
 entry is Nyx Sentinel (Engineering Preview). No service is started at login.
-The installed user guide and license are under /usr/share/doc/nyx-sentinel-preview.
+The installed user guide, license and dependency inventory are under
+/usr/share/doc/nyx-sentinel-preview.
 No automatic list download or activation is performed by the launcher.
 
 Removal: `sudo apt remove nyx-sentinel-preview`. The package intentionally has
