@@ -154,9 +154,11 @@ See [country-blocking engineering plan](docs/COUNTRY_BLOCKING.md),
 
 No accounts, subscriptions, telemetry, network-payload capture, cloud analysis,
 or uploads of user network history. By default socket observations stay in memory and are cleared on exit. Users may explicitly enable bounded local disk history or export observations. No legacy executable, driver or source code is bundled. The new Sentinel
-source is licensed **MIT**; country data is **CC0-1.0** from ipverse. Runtime
-`psutil`, Python, Tk and other dependencies require their own attribution and
-inventory at release.
+source is licensed **MIT**. Optional IP-prefix data from ipverse is identified
+as **CC0-1.0** and is downloaded, not bundled. The separate bundled country-code
+and display-name catalogue has unresolved upstream attribution; redistribution
+remains held pending compliance review. Runtime `psutil`, Python, Tk and other
+dependencies require their own attribution and inventory at release.
 
 Historical credit: **PeerGuardian / Phoenix Labs / Cory Nelson; Tim Leonard;
 PeerBlock / Mark Bulas, PeerBlock LLC, and contributors.** Historical licensing
