@@ -22,5 +22,8 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-Third-party country data source is not bundled. See source docs/DEPENDENCIES.md
-for the separate dependency and attribution review.
+Optional IP-prefix data downloaded from ipverse is not bundled. The separate
+bundled country-code/display-name catalogue has unresolved upstream attribution;
+redistribution is held pending compliance review. Sentinel-owned application
+code retains MIT terms; third-party material retains applicable terms.
+See the accompanying DEPENDENCIES.md for dependency and attribution review.
