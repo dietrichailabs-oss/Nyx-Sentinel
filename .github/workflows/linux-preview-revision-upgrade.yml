@@ -23,11 +23,11 @@ jobs:
           test "$(id -u)" -ne 0
           test "$(uname -m)" = x86_64
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          base=c0209df3ecff909074084285ba50fd507df4f5f3
-          old=26687632c59d895209bfcefbc706a637aedc1a5b
+          base=70ac8597c032f82bdb24367dece2cfbff81f238c
+          old=70ac8597c032f82bdb24367dece2cfbff81f238c
           product=b3c167af84f3c854582d7a18ad5f101246b0f3c6
           git merge-base --is-ancestor "$base" HEAD
-          test "$(git diff --name-only "$base" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/linux-preview-revision-upgrade.yml packaging/linux/INSTALL.md packaging/linux/build_deb.py)"
+          test "$(git diff --name-only "$base" HEAD | LC_ALL=C sort)" = "$(printf '%s\n' .github/workflows/linux-preview-revision-upgrade.yml README.md docs/DEPENDENCIES.md packaging/linux/INSTALL.md packaging/linux/build_deb.py packaging/linux/copyright)"
           git diff --exit-code "$product" HEAD -- nyx_sentinel pyproject.toml
           work="$(mktemp -d "$RUNNER_TEMP/sentinel-upgrade.XXXXXXXX")"
           tag="sentinel-upgrade:$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
@@ -35,13 +35,13 @@ jobs:
           export LC_ALL=C TZ=UTC
           mkdir "$work/old-source" "$work/context"
           git archive "$old" | tar -x -C "$work/old-source"
-          /usr/bin/python3 -I -B "$work/old-source/packaging/linux/build_deb.py" "$work/old-build" --epoch "$(git show -s --format=%ct "$old")"
+          /usr/bin/python3 -I -B "$work/old-source/packaging/linux/build_deb.py" "$work/old-build" --epoch "$(git show -s --format=%ct "$product")"
           /usr/bin/python3 -I -B packaging/linux/build_deb.py "$work/new-build" --epoch "$(git show -s --format=%ct "$product")"
-          previous="$work/old-build/nyx-sentinel-preview_0.0.18-3_amd64.deb"
-          successor="$work/new-build/nyx-sentinel-preview_0.0.18-4_amd64.deb"
-          test "$(sha256sum "$previous" | cut -d ' ' -f 1)" = 54d505fe3a668bb707a7999ae15f2a562e8a49a88a2dca47d79277af93e87fd4
-          test "$(dpkg-deb -f "$previous" Version)" = 0.0.18-3
-          test "$(dpkg-deb -f "$successor" Version)" = 0.0.18-4
+          previous="$work/old-build/nyx-sentinel-preview_0.0.18-4_amd64.deb"
+          successor="$work/new-build/nyx-sentinel-preview_0.0.18-5_amd64.deb"
+          test "$(sha256sum "$previous" | cut -d ' ' -f 1)" = e68577bdadffee371b3cdcdcf651c2ed81bb1e3fe791ef95d19075cc59a1f864
+          test "$(dpkg-deb -f "$previous" Version)" = 0.0.18-4
+          test "$(dpkg-deb -f "$successor" Version)" = 0.0.18-5
           dpkg --compare-versions "$(dpkg-deb -f "$successor" Version)" gt "$(dpkg-deb -f "$previous" Version)"
           for archive in "$previous" "$successor"; do
             test "$(dpkg-deb -f "$archive" Package)" = nyx-sentinel-preview
@@ -51,6 +51,12 @@ jobs:
             test "$(find "$work/control" -mindepth 1 -printf '%P\n')" = control
             rm -r "$work/control"
           done
+          test "$(dpkg-deb -f "$successor" Depends)" = 'python3 (>= 3.11), python3-tk, python3-psutil (>= 5.9), iproute2'
+          dpkg-deb -x "$successor" "$work/successor-extracted"
+          cmp docs/DEPENDENCIES.md "$work/successor-extracted/usr/share/doc/nyx-sentinel-preview/DEPENDENCIES.md"
+          cmp packaging/linux/copyright "$work/successor-extracted/usr/share/doc/nyx-sentinel-preview/copyright"
+          cmp packaging/linux/INSTALL.md "$work/successor-extracted/usr/share/doc/nyx-sentinel-preview/INSTALL.md"
+          echo SUCCESSOR_EXACT_NOTICE_BYTES_PASS
           printf 'REVISION_CANDIDATE_SHA256=%s\n' "$(sha256sum "$successor" | cut -d ' ' -f 1)"
           cp "$previous" "$work/context/old.deb"
           cp "$successor" "$work/context/new.deb"
@@ -93,14 +99,14 @@ jobs:
           snapshot() {
             find /home/sentinel/.local/share/nyx-sentinel -type f -print0 | sort -z | xargs -0 sha256sum
           }
-          install_package /tmp/old.deb 0.0.18-3
+          install_package /tmp/old.deb 0.0.18-4
           printf '8.8.4.4/32\n' >/tmp/synthetic.cidr
           chmod 644 /tmp/synthetic.cidr
           runuser -u sentinel -- env XDG_DATA_HOME=/home/sentinel/.local/share /usr/bin/nyx-sentinel-preview import upgrade-fixture /tmp/synthetic.cidr --format cidr --provider 'offline synthetic fixture' --license 'test-only'
           state
           snapshot >/tmp/before
           test -s /tmp/before
-          install_package /tmp/new.deb 0.0.18-4
+          install_package /tmp/new.deb 0.0.18-5
           state
           snapshot >/tmp/after
           cmp /tmp/before /tmp/after
@@ -121,8 +127,8 @@ jobs:
                       assert hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(tar.extractfile(member).read()).digest()
                       count += 1
               assert proc.wait() == 0
-              assert count == 32
-              print('UPGRADE_EXACT_PAYLOAD_32_PASS')
+              assert count == 33
+              print('UPGRADE_EXACT_PAYLOAD_33_PASS')
           PY
           runuser -u sentinel -- /usr/bin/nyx-sentinel-preview --help >/dev/null
           dpkg --purge nyx-sentinel-preview
